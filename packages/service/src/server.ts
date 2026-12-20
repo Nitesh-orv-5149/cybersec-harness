@@ -16,6 +16,7 @@ import { browserAvailable } from './browser.js';
 import { newId } from './util.js';
 import { log } from './log.js';
 import { registerAgentRoutes } from './agentMemory.js';
+import { registerBrowserAgentRoutes } from './browserAgent/routes.js';
 
 export class Service {
   readonly store: Store;
@@ -183,6 +184,7 @@ export class Service {
     }));
 
     registerAgentRoutes(app, h, this.store, (req) => this.session(req).id);
+    registerBrowserAgentRoutes(app, h, (req) => this.session(req));
 
     // ---- dependency vulnerability scanning (external tools; never downloaded or installed by the service) ----
     app.get('/api/projects/:id/security/scanners', h(async (req) => this.session(req).deps.scanners(req.query.refresh === '1')));

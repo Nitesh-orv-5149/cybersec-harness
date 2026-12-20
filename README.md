@@ -237,6 +237,26 @@ packages/orchestrator/.venv/bin/pip install -r packages/orchestrator/requirement
 
 ---
 
+## Run an assigned browser task
+
+With the harness service monitoring `sample-app` and Ollama running, approve the project's build and start commands in the dashboard's **Compare** tab. Then assign a UI task from the orchestrator's Python environment.
+
+```sh
+python packages/orchestrator/browser_agent.py --project sample-app "Open Orders and take a screenshot of the list"
+```
+
+The service builds and runs a managed copy of the app for the Playwright session. The command reports whether the task completed and closes the session. Open the dashboard's **Agent** tab to follow the run and expand the screenshot action to open the saved image. Use `--model` to select another installed Ollama model.
+
+### Verify predefined sample-app browser requirements
+
+After approving the selected `sample-app` project's run commands in **Compare**, run:
+
+```sh
+python packages/orchestrator/main.py --verify-browser --project sample-app
+```
+
+The baseline checks that the homepage renders successfully and that only passive HTTP methods appear in the captured initial load. In an interactive terminal, type `yes` at the prompt to allow one empty order submission. That optional check verifies the visible validation message and HTTP 400. Declining or running noninteractively skips it. Both checks use the same managed app session, and the **Agent** tab displays the results and screenshots.
+
 ## A Small Tutorial on How to Use This Project
 
 Follow this hands-on tutorial to see CyberSec Harness detect, analyze, and verify a security vulnerability in real time.

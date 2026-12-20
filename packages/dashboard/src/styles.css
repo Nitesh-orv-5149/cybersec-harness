@@ -394,6 +394,13 @@ fieldset.targets legend { margin-bottom: 4px; }
 .memory-tool { color: var(--teal); font-weight: 500; min-width: 80px; }
 .memory-content { flex: 1; }
 .call-out { margin: 0; padding: 10px 12px; background: var(--code-bg); border-top: 1px solid var(--line); font: 12px/1.5 var(--mono); overflow-x: auto; white-space: pre; color: var(--muted); }
+.verification-event { display: grid; gap: 5px; padding: 8px 12px; overflow-wrap: anywhere; }
+.verification-event p { margin: 0; }
+.verification-event a { justify-self: start; }
+.verification-event summary { cursor: pointer; }
+.verification-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
+.verification-meta .call-status { margin-inline-start: auto; }
+.verification-evidence { margin: 4px 0 0; padding-inline-start: 18px; }
 
 /* ---------- command palette ---------- */
 .palette-backdrop { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.4); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px; animation: fade-in 140ms var(--ease); }

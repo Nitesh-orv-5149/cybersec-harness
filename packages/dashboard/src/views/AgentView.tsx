@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Ctx } from '../App';
 import { TerminalLine } from '../TerminalLine';
-import { api, timeAgo } from '../api';
+import { api, artifactUrl, timeAgo } from '../api';
 
 interface AgentEvent {
   _id: string;
@@ -18,10 +18,11 @@ interface AgentEvent {
 // A "step" is one endpoint the agent investigated: its decision plus the tool calls and memory accesses that followed.
 interface Step { endpoint: string | null; decision: AgentEvent | null; calls: AgentEvent[]; }
 // A "turn" is everything triggered by one code change (like one turn of a coding agent).
-interface Turn { id: string; change: AgentEvent | null; at: string; steps: Step[]; }
+interface Turn { id: string; change: AgentEvent | null; at: string; steps: Step[]; verification?: AgentEvent[]; }
 
-function groupTurns(events: AgentEvent[]): Turn[] {
+export function groupTurns(events: AgentEvent[]): Turn[] {
   const turns: Turn[] = [];
+  const verificationRuns = new Map<string, Turn & { verification: AgentEvent[] }>();
   let turn: Turn | null = null;
   let step: Step | null = null;
   const newTurn = (change: AgentEvent | null, at: string): Turn => {
@@ -29,6 +30,18 @@ function groupTurns(events: AgentEvent[]): Turn[] {
     turns.push(t); step = null; return t;
   };
   for (const e of events) {
+    if (e.tool === 'browser_verify') {
+      const id = typeof e.data?.runId === 'string' ? e.data.runId : e._id;
+      let run = verificationRuns.get(id);
+      if (!run) {
+        run = { id: `browser-verify-${id}`, change: null, at: e.at, steps: [], verification: [] };
+        verificationRuns.set(id, run);
+        turns.push(run);
+      }
+      if (e.data?.stage === 'start') run.change = e;
+      else run.verification.push(e);
+      continue;
+    }
     if (e.type === 'change') { turn = newTurn(e, e.at); continue; }
     if (!turn) turn = newTurn(null, e.at);
     if (e.type === 'decision') {
@@ -61,9 +74,62 @@ const STATUS_TONE: Record<string, string> = {
   finding: 'bad', findings: 'bad', failed: 'bad', error: 'bad',
   clean: 'ok', skipped: 'faint', run: 'muted',
   hit: 'memory', cached: 'memory', cold: 'faint',
+  ok: 'ok', completed: 'ok', blocked: 'warn',
 };
 // Display label only — the underlying status value ('finding') is unchanged elsewhere (data model, filters).
 const STATUS_LABEL: Record<string, string> = { finding: 'vulnerability', findings: 'vulnerabilities' };
+const VERIFICATION_STATUS = new Map([
+  ['run', 'Started'], ['ok', 'Passed'], ['failed', 'Failed'], ['skipped', 'Skipped'],
+  ['completed', 'Completed'], ['blocked', 'Blocked'], ['cancelled', 'Cancelled'],
+]);
+const VERIFICATION_STAGE = new Map([['handoff', 'Handoff'], ['result', 'Result'], ['approval', 'Approval decision']]);
+const actorName = (actor: unknown) => actor === 'orchestrator' ? 'Orchestrator' : actor === 'browser_agent' ? 'Browser agent' : '';
+
+function screenshotPath(value: unknown) {
+  return typeof value === 'string' && /^browser-agent\/[\w-]+\/[\w-]+\.png$/.test(value) ? value : null;
+}
+
+function VerificationEvent({ event, projectId }: { event: AgentEvent; projectId: string }) {
+  const data = event.data ?? {};
+  const status = statusOf(event);
+  const statusLabel = data.stage === 'approval' && status === 'ok' ? 'Approved' : VERIFICATION_STATUS.get(status) ?? status;
+  const tone = STATUS_TONE[status] ?? 'muted';
+  const stage = VERIFICATION_STAGE.get(data.stage);
+  const direction = [actorName(data.from), actorName(data.to)].filter(Boolean).join(' → ');
+  const screenshot = screenshotPath(data.screenshot);
+  const checks = Object.entries(data.checks ?? {}).filter(([, value]) => typeof value === 'boolean');
+  const requests = (Array.isArray(data.network) ? data.network : []).flatMap((request) => {
+    if (typeof request?.method !== 'string' || !/^[A-Z]{1,12}$/.test(request.method) || typeof request?.path !== 'string') return [];
+    const path = request.path.split(/[?#]/, 1)[0];
+    return [`${request.method} ${/^\/(?!\/)/.test(path) ? path : '(redacted path)'} · ${Number.isInteger(request.status) ? request.status : 'no response'}`];
+  });
+  const consoleLevels = (Array.isArray(data.console) ? data.console : []).flatMap((entry) =>
+    ['error', 'warning', 'warn', 'log', 'info', 'debug', 'pageerror', 'other'].includes(entry?.level) ? [entry.level] : []);
+  return (
+    <div className={`call tone-${tone}`}>
+      <div className="verification-event">
+        <div className="verification-meta">
+          {direction && <span className="call-fn">{direction}</span>}
+          {stage && <span className="muted small">{stage}</span>}
+          <span className={`call-status st-${tone}`}>{statusLabel}</span>
+        </div>
+        <div>{event.title}</div>
+        {event.detail && <p className="small muted">{event.detail}</p>}
+        {screenshot && <a className="small" href={artifactUrl(projectId, screenshot)} target="_blank" rel="noreferrer">Open screenshot</a>}
+        {(checks.length > 0 || requests.length > 0 || consoleLevels.length > 0) && (
+          <details>
+            <summary className="small muted">Browser evidence</summary>
+            <ul className="verification-evidence small">
+              {checks.map(([name, passed]) => <li key={name}>{name.replace(/[_-]/g, ' ')} · {passed ? 'passed' : 'failed'}</li>)}
+              {requests.map((request, index) => <li key={index} className="mono">{request}</li>)}
+              {consoleLevels.length > 0 && <li>Console levels · {consoleLevels.join(', ')}</li>}
+            </ul>
+          </details>
+        )}
+      </div>
+    </div>
+  );
+}
 
 const MemoryIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -144,13 +210,14 @@ function MemoryCall({ e }: { e: AgentEvent }) {
   );
 }
 
-function ToolCall({ e }: { e: AgentEvent }) {
+function ToolCall({ e, projectId }: { e: AgentEvent; projectId: string }) {
   const [open, setOpen] = useState(false);
   const status = statusOf(e);
   const tone = STATUS_TONE[status] ?? 'muted';
   const hasData = e.data && Object.keys(e.data).length > 0;
   const name = e.tool ?? (e.type === 'scan' ? 'dependency-scan' : e.type);
   const mem = e.data?.memory as { verdict?: string; ttl?: string } | undefined;
+  const screenshot = e.tool === 'browser_screenshot' ? screenshotPath(e.data?.screenshot) : null;
 
   return (
     <div className={`call tone-${tone}`}>
@@ -167,12 +234,13 @@ function ToolCall({ e }: { e: AgentEvent }) {
         <span className="spacer" style={{ flex: 1 }} />
         <span className={`call-status st-${tone}`}>{STATUS_LABEL[status] ?? status}</span>
       </button>
+      {open && screenshot && <a href={artifactUrl(projectId, screenshot)} target="_blank" rel="noreferrer">Open screenshot</a>}
       {open && hasData && <pre className="call-out">{JSON.stringify(e.data, null, 2)}</pre>}
     </div>
   );
 }
 
-function StepBlock({ step }: { step: Step }) {
+function StepBlock({ step, projectId }: { step: Step; projectId: string }) {
   const d = step.decision;
   const reason = (d?.data?.reason as string) ?? d?.detail ?? '';
   const isFallback = reason.startsWith('fallback');
@@ -193,7 +261,7 @@ function StepBlock({ step }: { step: Step }) {
         {step.calls.map((c) => (
           c.type === 'memory' || c.tool === 'memory'
             ? <MemoryCall key={c._id} e={c} />
-            : <ToolCall key={c._id} e={c} />
+            : <ToolCall key={c._id} e={c} projectId={projectId} />
         ))}
       </div>
     </div>
@@ -264,22 +332,34 @@ export function AgentView({ ctx }: { ctx: Ctx }) {
       ) : (
         <div className="transcript">
           {turns.map((t) => (
-            <section className="turn" key={t.id}>
-              <div className="turn-rail"><span className="turn-dot" /></div>
-              <div className="turn-body">
-                <header className="turn-head">
-                  <span className="turn-kind">change</span>
-                  <span className="turn-title">{t.change?.title ?? 'Activity'}</span>
-                  <span className="spacer" style={{ flex: 1 }} />
-                  <span className="faint small" title={new Date(t.at).toLocaleString()}>{timeAgo(t.at)}</span>
-                </header>
-                {t.change?.detail && <div className="turn-sub mono small">{t.change.detail}</div>}
-                {t.steps.map((s, i) => <StepBlock key={(s.decision?._id ?? 'loose') + i} step={s} />)}
-              </div>
-            </section>
+            <AgentTurn key={t.id} turn={t} projectId={ctx.projectId} />
           ))}
         </div>
       )}
     </div>
+  );
+}
+
+export function AgentTurn({ turn, projectId }: { turn: Turn; projectId: string }) {
+  const { change, verification } = turn;
+  return (
+    <section className="turn">
+      <div className="turn-rail"><span className="turn-dot" /></div>
+      <div className="turn-body">
+        <header className="turn-head">
+          <span className="turn-kind">{verification ? 'browser verification' : change?.tool === 'browser_task' ? 'browser task' : 'change'}</span>
+          <span className="turn-title">{change?.title ?? 'Activity'}</span>
+          <span className="spacer" style={{ flex: 1 }} />
+          <span className="faint small" title={new Date(turn.at).toLocaleString()}>{timeAgo(turn.at)}</span>
+        </header>
+        {change?.detail && <div className="turn-sub mono small">{change.detail}</div>}
+        {verification && (
+          <div className="step calls">
+            {verification.map((event) => <VerificationEvent key={event._id} event={event} projectId={projectId} />)}
+          </div>
+        )}
+        {turn.steps.map((step, i) => <StepBlock key={(step.decision?._id ?? 'loose') + i} step={step} projectId={projectId} />)}
+      </div>
+    </section>
   );
 }

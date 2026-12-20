@@ -71,7 +71,9 @@ export function prepareWorkspace(snapshotPath: string, projectRoot: string, cfg:
   fs.mkdirSync(path.dirname(workDir), { recursive: true });
   fs.cpSync(path.join(snapshotPath, 'src'), workDir, { recursive: true });
   const nm = path.join(projectRoot, 'node_modules');
-  if (cfg.snapshot.linkNodeModules && fs.existsSync(nm)) fs.symlinkSync(nm, path.join(workDir, 'node_modules'), 'dir');
+  if (cfg.snapshot.linkNodeModules && fs.existsSync(nm)) {
+    fs.symlinkSync(nm, path.join(workDir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  }
   return workDir;
 }
 

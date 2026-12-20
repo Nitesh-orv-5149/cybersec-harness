@@ -14,6 +14,7 @@ import { Store, StoreUnavailableError } from './store/mongo.js';
 import { captureSnapshot, collectFiles, manifestDiff, prepareWorkspace, type SnapshotInfo, type ManifestEntry } from './snapshots.js';
 import { buildAndStart, StepError, type RunningApp } from './runner.js';
 import { browserAvailable, launchBrowser, runScenario, type ScenarioResult } from './browser.js';
+import { BrowserAgentSessions } from './browserAgent/session.js';
 import { classify, diffScreenshots, type ComparisonItem } from './compare.js';
 import { graphFindings, runtimeFindings, type FindingDraft } from './findings.js';
 import { log } from './log.js';
@@ -74,6 +75,7 @@ export class ProjectSession extends EventEmitter {
   browserJob: { runId: string; status: BrowserRunStatus; abort: AbortController; candidateSnapshotId?: string; startedAt: Date; phase?: string } | null = null;
   private verifyQueued = false;
   lastBrowserRun: Record<string, unknown> | null = null;
+  readonly browserAgent: BrowserAgentSessions;
   readonly deps: DependencyScanService;
   readonly web: WebScanService;
   readonly scans = new Map<KindId, ScanService>();
@@ -84,6 +86,7 @@ export class ProjectSession extends EventEmitter {
     this.id = `prj_${shortHash(this.root, 16)}`;
     this.name = path.basename(this.root);
     this.loaded = loadProjectConfig(this.root);
+    this.browserAgent = new BrowserAgentSessions(this.projectDir, (signal) => this.startManagedTarget(signal), () => this.cfg.browser.mask);
     this.makeAnalyzer();
     this.deps = new DependencyScanService({
       projectId: this.id, root: this.root, projectDir: this.projectDir, store: this.store,
@@ -249,6 +252,7 @@ export class ProjectSession extends EventEmitter {
     this.deps.cancel();
     this.web.cancel();
     for (const sc of this.scans.values()) sc.cancel();
+    await this.browserAgent.dispose();
     await this.stopMonitoring().catch(() => {});
   }
 

@@ -80,8 +80,9 @@ export class MemoryCollection {
     return { matchedCount: inserted ? 0 : 1 };
   }
   async findOneAndUpdate(q: Doc, u: Doc, opts: { upsert?: boolean } = {}) {
+    const matched = this.docs.find((doc) => matches(doc, q));
     await this.updateOne(q, u, opts);
-    return this.findOne(q);
+    return matched ? structuredClone(matched) : this.findOne(q);
   }
   async updateMany(q: Doc, u: Doc) {
     const ids = this.docs.filter((x) => matches(x, q)).map((x) => x._id);

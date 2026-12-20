@@ -4,6 +4,7 @@ dependency scanners (npm audit, OSV-Scanner, OSV.dev API, Trivy) the service run
 The orchestrator never runs those scanners itself — it asks the service to, so results land in the
 same MongoDB as the graph and show up in the dashboard's Security view.
 """
+import os
 import time
 import requests
 
@@ -17,11 +18,27 @@ def _url(project_id: str, path: str) -> str:
     return f"{HARNESS_HTTP}/api/projects/{project_id}{path}"
 
 
-def project_id() -> str:
-    projects = requests.get(f"{HARNESS_HTTP}/api/projects", timeout=5).json()
+def project_id(wanted: str | None = None, *, expected_name: str | None = None) -> str:
+    response = requests.get(f"{HARNESS_HTTP}/api/projects", timeout=5)
+    response.raise_for_status()
+    projects = response.json()
+    if expected_name is not None:
+        projects = [p for p in projects if p.get("name") == expected_name]
     if not projects:
         raise RuntimeError("no project registered on the harness — is it monitoring sample-app?")
-    return projects[0]["id"]
+    # HARNESS_PROJECT picks one by id or name when the service monitors several (e.g. sample-app and juice-shop).
+    wanted = wanted or os.environ.get("HARNESS_PROJECT")
+    if not wanted:
+        return projects[0]["id"]
+    for p in projects:
+        if p.get("id") == wanted:
+            return p["id"]
+    matches = [p["id"] for p in projects if p.get("name") == wanted]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise RuntimeError(f"Multiple projects are named {wanted!r}. Use one of these IDs: {', '.join(matches)}")
+    raise RuntimeError(f"Project {wanted!r} is not registered. Available names: {[p.get('name') for p in projects]}")
 
 
 def status(project_id: str) -> dict:
@@ -44,14 +61,16 @@ def changed_endpoints(project_id: str) -> list[dict]:
 
 def log_event(project_id: str, type: str, title: str, *, endpoint: str | None = None,
               tool: str | None = None, severity: str | None = None, detail: str | None = None,
-              data: dict | None = None) -> None:
+              data: dict | None = None, required: bool = False) -> None:
     """Report one agent-activity event to the harness so it shows up in the dashboard's AI agent tab.
     Best-effort: a logging failure must never stop the investigation."""
     payload = {"type": type, "title": title, "endpoint": endpoint, "tool": tool,
                "severity": severity, "detail": detail, "data": data}
     try:
-        requests.post(_url(project_id, "/agent/events"), json=payload, timeout=5)
+        requests.post(_url(project_id, "/agent/events"), json=payload, timeout=5).raise_for_status()
     except requests.RequestException as e:
+        if required:
+            raise
         print(f"[agent-log] could not report event ({e})")
 
 

@@ -25,8 +25,8 @@ export interface ScenarioResult {
 const STEP_TIMEOUT = 5000;
 const FREEZE_CSS = '*,*::before,*::after{transition:none!important;animation:none!important;caret-color:transparent!important;scroll-behavior:auto!important}';
 
-export async function launchBrowser(): Promise<Browser> {
-  return chromium.launch({ headless: true });
+export async function launchBrowser(options?: Parameters<typeof chromium.launch>[0]): Promise<Browser> {
+  return chromium.launch({ headless: true, ...options });
 }
 
 export function browserAvailable(): { ok: boolean; reason?: string } {

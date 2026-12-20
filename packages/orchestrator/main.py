@@ -13,6 +13,7 @@ that isn't installed or reachable.
 No containers, no new infra beyond the harness/sample-app that are already running host-direct.
 Run with: packages/orchestrator/.venv/bin/python packages/orchestrator/main.py
 """
+import argparse
 import asyncio
 import json
 import websockets
@@ -173,5 +174,26 @@ async def watch():
                 investigate(project_id, endpoint, available, run_deps=(i == 0))
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-browser", action="store_true", help="Run predefined sample-app UI checks")
+    parser.add_argument("--project", help="Registered sample-app project name or ID")
+    parser.add_argument("--service-port", type=int, help="Local harness port for browser verification")
+    args = parser.parse_args()
+    if not args.verify_browser:
+        if args.project or args.service_port is not None:
+            parser.error("--project and --service-port require --verify-browser")
+        asyncio.run(watch())
+        return 0
+    if not args.project:
+        parser.error("--verify-browser requires --project")
+    if args.service_port is not None:
+        if not 1 <= args.service_port <= 65535:
+            parser.error("service port must be between 1 and 65535")
+        harness.HARNESS_HTTP = f"http://127.0.0.1:{args.service_port}"
+    import browser_verify
+    return browser_verify.main(args.project)
+
+
 if __name__ == "__main__":
-    asyncio.run(watch())
+    raise SystemExit(main())
