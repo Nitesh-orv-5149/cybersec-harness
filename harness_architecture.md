@@ -1,97 +1,41 @@
-# Harness architecture: current vs. vision
+# CyberSec Harness folder guide
 
-## Current (what's built and running)
+CyberSec Harness runs from this repository and opens a separate application folder passed through `--project`. The target stays in its own repository with its own dependencies and workbench configuration.
 
-```
-sample-app (Express, :3000)
-  routes/orders.js, routes/users.js, routes/tools.js
-  src/services, src/lib, src/middleware
-  public/ (static frontend)
-        │
-        │ file changes on disk
-        ▼
-chokidar file watch ──► local service (Node/TS, 127.0.0.1:4317)
-editor events (VS Code ext) ─┘      │
-                                     ├─ analyzer: TS compiler API → per-file facts → linker → graph
-                                     ├─ debounce/coalesce queue → incremental re-parse → graph diff → impact
-                                     ├─ snapshots (content-addressed, baseline vs candidate)
-                                     ├─ runner (approved build/start commands, process groups)
-                                     ├─ Playwright scenarios → pixelmatch diff → classification
-                                     ├─ findings: deterministic rules + runtime↔graph correlation
-                                     └─ MongoDB (10 collections: events, snapshots, graphs,
-                                        analysis runs, findings, browser runs/results,
-                                        comparisons, verification records)
-                                     │
-                                     ▼
-                              dashboard (React + Cytoscape, :5173 dev / served by :4317)
-                              live over WebSocket — graph view, impact, reachability,
-                              browser-diff comparisons, history
+```text
+services/
+  dashboard/     React interface
+  orchestrator/  Python agent and verification workflows
+  service/       Node.js API, project lifecycle, and execution engine
+docs/           Project references and historical plans
+examples/       Example configuration for external targets
 ```
 
-Confirmed live: editing `sample-app/src/routes/orders.js` (e.g. adding a new endpoint) is
-picked up by chokidar within ~1s, re-parsed, and reflected in `graphVersion` /
-`nodeCount` / `edgeCount` without restarting anything. No Git integration — the trigger is
-a local file change, not a merge or commit.
+## How a request moves through the harness
 
-What this does **not** do yet: no autonomous decision-making, no deliberate vulnerability
-hunting, no LLM/agent loop. "Findings" are static deterministic rules (sensitive sinks,
-auth gaps the analyzer can see structurally) plus visual/assertion regressions from
-browser scenarios — not a security scan.
+1. The Node service registers the external project, reads its configuration, and watches saved files.
+2. The dashboard reads graphs, findings, and run history through HTTP. WebSocket events tell it when to refresh.
+3. For an assigned browser task, the Python orchestrator sends structured actions to the Node service, which runs Playwright and returns the current page observation. Ollama chooses actions in the free-form browser workflow. The predefined verification workflow uses fixed checks and prompts before the optional additional step.
+4. The service owns the managed local app process, browser session, result storage, and screenshot artifacts.
 
-## Vision (the actual product goal)
+## Inside `services/service`
 
-```
-sample-app (Express, :3000) ── intentionally vulnerable fixture
-        │
-        │ file changes on disk (API modified)
-        ▼
-chokidar file watch ──► local service (:4317)  [unchanged from current]
-                            │
-                            ├─ analyzer/graph/snapshots/runner/browser  [unchanged]
-                            │
-                            ▼
-                    NEW: agent orchestrator
-                            │
-              ┌─────────────┼──────────────────┐
-              ▼              ▼                  ▼
-        cybersec tool A  cybersec tool B   cybersec tool C
-        (e.g. static     (e.g. dependency   (e.g. dynamic probe
-         taint/SAST       / CVE check)       against running
-         pass)                               sample-app:3000)
-              │              │                  │
-              └──────────────┴──────────────────┘
-                            │
-                            ▼
-                 correlate findings + reasoning
-                            │
-                            ▼
-              MongoDB — agent memory
-              (past findings, what's already been tried,
-               fix/regression status across runs, so the
-               agent doesn't re-report or re-probe blindly)
-                            │
-                            ▼
-              structured findings output
-              (schema TBD — likely extends today's
-               graph_findings shape: severity, evidence,
-               correlation, status)
-                            │
-                            ▼
-                    dashboard: findings panel
-```
+| Path | Job |
+|---|---|
+| `src/cli.ts` | Starts the service and registers project folders passed on the command line. |
+| `src/server.ts` | Defines HTTP routes and WebSocket updates and serves the built dashboard. |
+| `src/project.ts` | Manages one monitored project, including file watching, graph refreshes, and run lifecycle. |
+| `src/config.ts` | Validates the harness settings and the target's workbench configuration. |
+| `src/analyzer/` | Parses JavaScript and TypeScript, links routes and code symbols, and answers impact and reachability queries. |
+| `src/browserAgent/` | Runs interactive Playwright sessions. Routes validate actions, sessions own the browser, scope restricts requests to the managed local origin, and observation and telemetry modules return page evidence. |
+| `src/browser.ts`, `src/compare.ts` | Run configured browser scenarios and compare baseline and candidate results. |
+| `src/snapshots.ts`, `src/runner.ts` | Capture source snapshots and start and stop managed copies using approved project commands. |
+| `src/security/` | Contains the dependency, secret, infrastructure, API, and web scanner adapters. Shared code manages tool readiness, execution, and finding correlation. |
+| `src/findings.ts` | Produces findings from graph observations and application run results. |
+| `src/agentMemory.ts`, `src/store/` | Expose agent run and memory endpoints and manage MongoDB collections, schemas, and queries. |
+| `test/` | Contains service tests and small test-specific fixtures. Some tests opt in to the separate sample app. |
 
-The trigger stays the same (local API/file change via chokidar — confirmed working, no
-Git merge needed). What's missing is everything from "agent orchestrator" down: an agent
-that, on each graph-affecting change, decides which cybersec tools to run against the
-affected endpoints, executes them, and writes correlated, deduplicated findings to Mongo
-as durable agent memory instead of ephemeral per-run output.
+## Inside the other services
 
-## Gap summary
-
-| Piece | Current | Vision |
-|---|---|---|
-| Trigger | chokidar file watch (confirmed working) | same — no change needed |
-| Decision-making | none (deterministic rules only) | agent orchestrator picks/runs tools per change |
-| Tools | TS analyzer + Playwright visual diff | + SAST/dependency/dynamic-probe tools |
-| MongoDB role | run history (events, snapshots, findings) | + agent memory (cross-run reasoning, dedup, fix tracking) |
-| Output | graph + visual-diff findings | structured vuln findings, schema TBD |
+- `services/dashboard/src/views/` holds the UI pages. `api.ts` talks to the backend, and `App.tsx` coordinates navigation and live project updates.
+- `services/orchestrator/main.py` is the Python entry point. `browser_agent.py` implements model-driven browser tasks and the structured browser session client. `browser_verify.py` runs the fixed sample-app checks. `harness.py` and `agent_memory.py` call the backend. `llm.py` handles calls to the local model.

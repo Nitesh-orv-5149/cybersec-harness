@@ -87,14 +87,14 @@ flowchart TD
 ```
 
 ### Component Breakdown
-- **AST Code Reachability Engine (`packages/service`):** Employs the TypeScript compiler API to extract semantic symbols, endpoint registrations, middleware chains, and tainted dataflows toward sensitive sinks (e.g., `db.query`, file writes, shell exec).
+- **AST Code Reachability Engine (`services/service`):** Employs the TypeScript compiler API to extract semantic symbols, endpoint registrations, middleware chains, and tainted dataflows toward sensitive sinks (e.g., `db.query`, file writes, shell exec).
 - **Security Scanner Suite:** Aggregates static and dynamic tools into unified canonical findings:
   - *Dependencies:* OSV.dev API, OSV-Scanner, npm audit, Trivy.
   - *Secrets:* Gitleaks 8.19+ (with regex redaction and entropy scoring).
   - *Infrastructure as Code (IaC):* Checkov 3.x (Dockerfiles, Kubernetes, Terraform).
   - *API Fuzzing & Web Scans:* Schemathesis 4.x and Nuclei 3.x.
-- **AI Agent Orchestrator (`packages/orchestrator`):** Lightweight Python daemon consuming harness WebSocket feeds. Uses local SLMs via Ollama to reason over code changes and dispatch surgical probes against running instances.
-- **Dashboard (`packages/dashboard`):** Modern React SPA featuring fluid glassmorphism, responsive Cytoscape.js directed acyclic graphs, live agent execution telemetry, and an auto-scrolling MongoDB memory inspector.
+- **AI Agent Orchestrator (`services/orchestrator`):** Lightweight Python daemon consuming harness WebSocket feeds. Uses local SLMs via Ollama to reason over code changes and dispatch surgical probes against running instances.
+- **Dashboard (`services/dashboard`):** Modern React SPA featuring fluid glassmorphism, responsive Cytoscape.js directed acyclic graphs, live agent execution telemetry, and an auto-scrolling MongoDB memory inspector.
 
 ---
 
@@ -201,10 +201,7 @@ cd cybersec-harness
 npm install
 npx playwright install chromium
 
-# Install sample target app
-(cd sample-app && npm install)
-
-# Build all packages (service, dashboard, extension)
+# Build the dashboard and backend
 npm run build
 ```
 
@@ -231,117 +228,45 @@ ollama pull IHA089/drana-infinity-1.5b:1.5b
 
 ### 4. Setup the AI Orchestrator Environment
 ```bash
-python3 -m venv packages/orchestrator/.venv
-packages/orchestrator/.venv/bin/pip install -r packages/orchestrator/requirements.txt
+python3 -m venv services/orchestrator/.venv
+services/orchestrator/.venv/bin/pip install -r services/orchestrator/requirements.txt
 ```
 
 ---
 
-## Run an assigned browser task
+## Connect a target application
 
-With the harness service monitoring `sample-app` and Ollama running, approve the project's build and start commands in the dashboard's **Compare** tab. Then assign a UI task from the orchestrator's Python environment.
+Keep the target in its own folder. Install its dependencies there and configure its build and start commands in its own `workbench.config.json`. The harness watches saved files in the registered project. See the [folder guide](harness_architecture.md) for how the services fit together.
 
 ```sh
-python packages/orchestrator/browser_agent.py --project sample-app "Open Orders and take a screenshot of the list"
+npm run start -- --project ../my-app
+```
+
+Open the dashboard at [127.0.0.1:4317](http://127.0.0.1:4317). The **Compare** tab lets you approve the target's configured build and start commands before managed browser runs.
+
+## Run an assigned browser task
+
+With the harness service monitoring your external app and Ollama running, approve the project's build and start commands in the dashboard's **Compare** tab. Then assign a UI task from the orchestrator's Python environment.
+
+```sh
+python services/orchestrator/browser_agent.py --project my-app "Open the homepage and take a screenshot"
 ```
 
 The service builds and runs a managed copy of the app for the Playwright session. The command reports whether the task completed and closes the session. Open the dashboard's **Agent** tab to follow the run and expand the screenshot action to open the saved image. Use `--model` to select another installed Ollama model.
 
 ### Verify predefined sample-app browser requirements
 
-After approving the selected `sample-app` project's run commands in **Compare**, run:
+The predefined Orders checks are specific to the separately maintained `sample-app`. Start the harness with `npm run start -- --project ../sample-app`. Then approve the project's build and start commands in **Compare** and run:
 
 ```sh
-python packages/orchestrator/main.py --verify-browser --project sample-app
+python services/orchestrator/main.py --verify-browser --project sample-app
 ```
 
 The baseline checks that the homepage renders successfully and that only passive HTTP methods appear in the captured initial load. In an interactive terminal, type `yes` at the prompt to allow one empty order submission. That optional check verifies the visible validation message and HTTP 400. Declining or running noninteractively skips it. Both checks use the same managed app session, and the **Agent** tab displays the results and screenshots.
 
-## A Small Tutorial on How to Use This Project
+## Tests with the external sample app
 
-Follow this hands-on tutorial to see CyberSec Harness detect, analyze, and verify a security vulnerability in real time.
-
-### Step 1: Start the Core Services
-Open three terminal windows:
-
-**Terminal 1 — Core Workbench Service:**
-```bash
-node --env-file=.env packages/service/dist/cli.js --project ./sample-app
-```
-*The service starts on `http://127.0.0.1:4317` and launches file watchers.*
-
-**Terminal 2 — Target Application (`sample-app`):**
-```bash
-node sample-app/src/server.js
-```
-*The vulnerable Express app starts on `http://127.0.0.1:3000`.*
-
-**Terminal 3 — AI Agent Orchestrator:**
-```bash
-packages/orchestrator/.venv/bin/python packages/orchestrator/main.py
-```
-*The agent connects to the harness WebSocket and begins monitoring AST diffs.*
-
----
-
-### Step 2: Open the Apple-Glass Dashboard
-Navigate to **`http://127.0.0.1:4317`** in your browser.
-1. **Code Graph:** View the auto-generated AST DAG mapping endpoints (`GET /api/orders/:id`), middleware, and database sinks.
-2. **Reachability Analysis:** Click on `getOrder` to trace sensitive SQL sinks (`db.query()`).
-3. **AI Agent Tab:** Observe the agent listening for code changes in idle mode.
-
----
-
-### Step 3: Trigger a Code Change & Watch the AI Agent
-Open [`sample-app/src/routes/orders.js`](file:///home/niteshkumar/code/cybersec-harness/sample-app/src/routes/orders.js) and add a new unauthenticated endpoint:
-```javascript
-router.get('/orders/:id/debug', (req, res) => {
-  res.json({ id: req.params.id, env: process.env.DB_PASSWORD, debug: true });
-});
-```
-Save the file. **Within ~1 second:**
-1. The **File Watcher** captures the save and the **AST Engine** recalculates the graph.
-2. The **AI Orchestrator** detects the new route and wakes up.
-3. The local **Drana-Infinity SLM** reasons over the route:
-   - Identifies an unauthenticated endpoint.
-   - Plans and dispatches `auth_probe` and `secret_scan`.
-4. In the **AI Agent Dashboard tab**, watch the streaming execution log:
-   - Green/red badges show probe results.
-   - The probe captures the exposed environment secret.
-   - MongoDB writes the observation to `security_observations` and creates an episodic memory in `agent_memories`.
-
----
-
-### Step 4: Verify Memory Pruning on Re-test
-Save the file again without changing the endpoint.
-- The agent wakes up, checks MongoDB memory, and notices the endpoint was already analyzed.
-- Redundant probes are automatically skipped:
-  ```
-  auth_probe skipped (memory: already recorded)
-  secret_scan skipped (memory: already recorded)
-  ```
-- This confirms **MongoDB-backed episodic memory** saving compute and network bandwidth.
-
----
-
-### Step 5: Testing with OWASP Juice Shop
-Want to benchmark against an enterprise-grade vulnerable application?
-1. Stop `sample-app` to free port `3000`.
-2. Run OWASP Juice Shop on port `3000`:
-   ```bash
-   cd /path/to/juice-shop
-   cp /path/to/cybersec-harness/examples/juice-shop.workbench.config.json ./workbench.config.json
-   PORT=3000 npm start
-   ```
-3. Restart the harness service pointing to Juice Shop:
-   ```bash
-   node --env-file=.env packages/service/dist/cli.js --project /path/to/juice-shop
-   ```
-4. CyberSec Harness will construct an extensive graph of Juice Shop's 100+ endpoints and orchestrate real-time security probing against real-world vulnerability challenges.
-
----
-
----
+Run `npm test` for the harness tests. Set `WORKBENCH_TEST_SAMPLE_APP` to the absolute path of the external sample app to include tests that depend on its exact code, routes, and pages. The browser verification integration also needs `WORKBENCH_TEST_PYTHON` set to a Python interpreter with the orchestrator requirements installed, plus Playwright Chromium or Chrome.
 
 ## User Flow Edge Cases & How We Solved Them
 

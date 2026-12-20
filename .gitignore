@@ -8,6 +8,7 @@ dist/
 test-results/
 playwright-report/
 __pycache__/
+.venv/
 .DS_Store
 __MACOSX/
 !.env.example
