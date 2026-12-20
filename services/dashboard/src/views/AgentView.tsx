@@ -325,8 +325,8 @@ export function AgentView({ ctx }: { ctx: Ctx }) {
           <h2>The agent hasn’t done anything yet</h2>
           <p className="muted">Its decisions and tool runs stream here like a coding agent’s transcript.</p>
           <ol className="onboard-steps">
-            <li><span>Start the orchestrator</span><TerminalLine cmd="services/orchestrator/.venv/bin/python services/orchestrator/main.py" /></li>
-            <li><span>Save a route file in the monitored project. The agent wakes within about a second.</span></li>
+            <li><span>Run an assigned browser task from the orchestrator’s Python environment.</span><TerminalLine cmd={'python services/orchestrator/browser_agent.py --project my-app "Open the homepage"'} /></li>
+            <li><span>Use the registered project name or ID. Saved files update the code graph.</span></li>
           </ol>
         </div>
       ) : (

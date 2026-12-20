@@ -104,6 +104,24 @@ describe.skipIf(!python || !sampleApp)('standalone Python browser verification t
     };
 
     try {
+      await project.init();
+      const inspectChanges = () => exec(python!, [
+        '-B', 'services/orchestrator/main.py', '--inspect-api-changes', '--project', project.id,
+        '--service-port', String(port),
+      ], options);
+      expect(JSON.parse((await inspectChanges()).stdout).affectedEndpoints).toEqual([]);
+      const source = fs.readFileSync(path.join(root, 'src', 'server.js'), 'utf8');
+      const previousVersion = project.live!.graphVersion;
+      expect(await project.setBuffer('src/server.js',
+        source + "\napp.get('/test-api-change', (_req, res) => res.send('ok'));\n")).toEqual({ accepted: true });
+      await vi.waitFor(() => expect(project.live!.graphVersion).toBeGreaterThan(previousVersion), 5000);
+      const inspected = await inspectChanges();
+      expect(JSON.parse(inspected.stdout)).toMatchObject({
+        affectedEndpoints: expect.arrayContaining([{ method: 'GET', path: '/test-api-change' }]),
+        removedEndpointIds: [],
+      });
+      expect(exchanges).toEqual([]);
+      expect(running).toEqual([]);
       await project.approveRunConfig(loadProjectConfig(root).runHash!);
       const denied = await exec(python!, [
         '-B', 'services/orchestrator/main.py', '--verify-browser', '--project', project.id, '--service-port', String(port),
@@ -187,7 +205,7 @@ describe.skipIf(!python || !sampleApp)('standalone Python browser verification t
         await expect(fetch(target.url)).rejects.toThrow();
       }
     } finally {
-      await project.browserAgent.dispose();
+      await project.dispose();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();

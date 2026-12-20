@@ -40,4 +40,4 @@ Backend tests and fixtures live in the repository's root `test/` folder. Some te
 ## Inside the other services
 
 - `services/dashboard/src/views/` holds the UI pages. `api.ts` talks to the backend, and `App.tsx` coordinates navigation and live project updates.
-- `services/orchestrator/main.py` is the Python entry point. `browser_agent.py` implements model-driven browser tasks and the structured browser session client. `browser_verify.py` runs the fixed sample-app checks. `harness.py` and `agent_memory.py` call the backend. `llm.py` handles calls to the local model.
+- `services/orchestrator/main.py` selects an explicit workflow. `api_changes.py` reports affected endpoints from the current backend graph. `browser_agent.py` implements model-driven browser tasks and the structured browser session client. `browser_verify.py` runs the fixed sample-app checks. `harness.py` and `agent_memory.py` call the backend. `llm.py` handles calls to the local model.

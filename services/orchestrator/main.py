@@ -1,37 +1,27 @@
-"""LLM orchestrator: watches the harness's live graph for changes, asks a local Qwen model which
-cybersec tools to run for the affected endpoint(s), runs them, and records findings in the dummy
-JSON memory store.
-
-Two kinds of tool are available:
-  - endpoint probes (auth_probe, sqli_probe, secret_scan): run here against the running sample-app
-  - dependency scanners (osv-api, npm-audit, osv-scanner, trivy): run by the harness service against
-    the project's lockfile, so results are persisted in MongoDB and shown in the dashboard
-
-The model only chooses from scanners the harness currently reports as ready, so it can't pick a tool
-that isn't installed or reachable.
-
-No containers, no new infra beyond the harness/sample-app that are already running host-direct.
-Run with: services/orchestrator/.venv/bin/python services/orchestrator/main.py
-"""
+"""Run a selected CyberSec Harness workflow on demand."""
 import argparse
-import asyncio
 import json
-import websockets
 
-import agent_memory
+import requests
+
 import harness
-import llm
-import tools
-from llm import ENDPOINT_TOOLS, DEPENDENCY_TOOLS
 
 
+# The legacy investigation workflow has no CLI or file-change entry point.
 def available_tools(project_id: str) -> list[str]:
     """Endpoint probes are always runnable; dependency scanners only if the harness reports them ready."""
+    from llm import DEPENDENCY_TOOLS, ENDPOINT_TOOLS
+
     ready = {s["tool"] for s in harness.ready_scanners(project_id)}
     return sorted(ENDPOINT_TOOLS) + sorted(DEPENDENCY_TOOLS & ready)
 
 
 def investigate(project_id: str, endpoint: dict, available: list[str], run_deps: bool) -> None:
+    import agent_memory
+    import llm
+    import tools
+    from llm import DEPENDENCY_TOOLS, ENDPOINT_TOOLS
+
     ep = f"{endpoint['method']} {endpoint['path']}"
     print(f"\n=== change detected: {ep} ===")
 
@@ -152,47 +142,38 @@ def investigate(project_id: str, endpoint: dict, available: list[str], run_deps:
                               data={"status": "findings", "new": new, "total": len(findings), "tools": dep_tools})
 
 
-async def watch():
-    project_id = harness.project_id()
-    print(f"watching project {project_id} via {harness.HARNESS_WS}")
-    # dependency scans are project-wide, so only run them once per change batch, not per endpoint
-    async with websockets.connect(harness.HARNESS_WS) as ws:
-        async for raw in ws:
-            msg = json.loads(raw)
-            if msg.get("kind") != "graph":
-                continue
-            endpoints = harness.changed_endpoints(project_id)
-            if not endpoints:
-                continue
-            available = available_tools(project_id)
-            print(f"[harness] available tools: {available}")
-            eps = ", ".join(f"{e['method']} {e['path']}" for e in endpoints)
-            harness.log_event(project_id, "change", f"Change affected {len(endpoints)} endpoint(s)",
-                              detail=eps, data={"endpoints": endpoints, "availableTools": available})
-            # dependency scan is whole-project, so run it only once per change batch (on the first endpoint)
-            for i, endpoint in enumerate(endpoints):
-                investigate(project_id, endpoint, available, run_deps=(i == 0))
-
-
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify-browser", action="store_true", help="Run predefined sample-app UI checks")
-    parser.add_argument("--project", help="Registered sample-app project name or ID")
-    parser.add_argument("--service-port", type=int, help="Local harness port for browser verification")
-    args = parser.parse_args()
-    if not args.verify_browser:
-        if args.project or args.service_port is not None:
-            parser.error("--project and --service-port require --verify-browser")
-        asyncio.run(watch())
+    command = parser.add_mutually_exclusive_group()
+    command.add_argument("--verify-browser", action="store_true", help="Run predefined sample-app UI checks")
+    command.add_argument("--inspect-api-changes", action="store_true", help="Report endpoints affected by the latest graph update")
+    parser.add_argument("--project", help="Registered project name or ID")
+    parser.add_argument("--service-port", type=int, help="Local harness port")
+    args = parser.parse_args(argv)
+    if not (args.verify_browser or args.inspect_api_changes):
+        if args.project is not None or args.service_port is not None:
+            parser.error("choose --verify-browser or --inspect-api-changes")
+        parser.print_help()
         return 0
     if not args.project:
-        parser.error("--verify-browser requires --project")
+        parser.error("--project is required")
     if args.service_port is not None:
         if not 1 <= args.service_port <= 65535:
             parser.error("service port must be between 1 and 65535")
         harness.HARNESS_HTTP = f"http://127.0.0.1:{args.service_port}"
-    import browser_verify
-    return browser_verify.main(args.project)
+    if args.verify_browser:
+        import browser_verify
+
+        return browser_verify.main(args.project)
+
+    import api_changes
+
+    try:
+        project_id = harness.project_id(args.project)
+        print(json.dumps(api_changes.inspect(project_id), indent=2))
+    except (requests.RequestException, RuntimeError, ValueError) as error:
+        parser.exit(1, f"Could not inspect API changes: {error}\n")
+    return 0
 
 
 if __name__ == "__main__":

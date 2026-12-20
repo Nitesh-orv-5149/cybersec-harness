@@ -9,7 +9,6 @@ import time
 import requests
 
 HARNESS_HTTP = "http://127.0.0.1:4317"
-HARNESS_WS = "ws://127.0.0.1:4317/ws"
 
 DEPENDENCY_FILES = {"package.json", "package-lock.json", "npm-shrinkwrap.json"}
 
@@ -45,9 +44,15 @@ def status(project_id: str) -> dict:
     return requests.get(_url(project_id, "/status"), timeout=5).json()
 
 
+def project_graph(project_id: str) -> dict:
+    response = requests.get(_url(project_id, "/graph"), timeout=5)
+    response.raise_for_status()
+    return response.json()
+
+
 def changed_endpoints(project_id: str) -> list[dict]:
     """Endpoint nodes whose source file is in the harness's most recent change set."""
-    graph_res = requests.get(_url(project_id, "/graph"), timeout=5).json()
+    graph_res = project_graph(project_id)
     changed_files = set(graph_res.get("lastChangedFiles") or [])
     graph = graph_res.get("graph")
     if not changed_files or not graph:

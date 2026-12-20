@@ -66,7 +66,7 @@ flowchart TD
     FS --> Watcher
     Watcher --> AST
     AST -->|WebSocket Stream| UI_Layer
-    AST -->|Diff Trigger| Agent
+    AST -->|Requested graph context| Agent
     Code --> Snapshots
     Snapshots --> Runner
     Runner --> Verifier
@@ -93,7 +93,7 @@ flowchart TD
   - *Secrets:* Gitleaks 8.19+ (with regex redaction and entropy scoring).
   - *Infrastructure as Code (IaC):* Checkov 3.x (Dockerfiles, Kubernetes, Terraform).
   - *API Fuzzing & Web Scans:* Schemathesis 4.x and Nuclei 3.x.
-- **AI Agent Orchestrator (`services/orchestrator`):** Lightweight Python daemon consuming harness WebSocket feeds. Uses local SLMs via Ollama to reason over code changes and dispatch surgical probes against running instances.
+- **AI Agent Orchestrator (`services/orchestrator`):** Python workflows for assigned browser tasks, predefined browser verification, and on-demand API change inspection.
 - **Dashboard (`services/dashboard`):** Modern React SPA featuring fluid glassmorphism, responsive Cytoscape.js directed acyclic graphs, live agent execution telemetry, and an auto-scrolling MongoDB memory inspector.
 
 ---
@@ -109,7 +109,7 @@ Instead of re-analyzing the entire workspace on every keystroke, CyberSec Harnes
 ### 2. Autonomous Local SLM Tool Planning
 Rather than invoking high-latency, cloud-based LLMs that introduce security and privacy risks:
 - We fine-tune / prompt specialized small models (such as `IHA089/drana-infinity-1.5b` or `qwen3:4b-instruct`) running entirely on local CPU/GPU via Ollama.
-- Inference latency is ultra-low (~110ms warm response), enabling sub-second reaction times to file saves.
+- For assigned browser tasks, Ollama chooses actions from observations returned by Playwright.
 - The agent uses structured JSON schema tool calls to select only ready and relevant security probes (e.g. skipping SQLi testing if an endpoint has no database dependencies).
 
 ### 3. Dual-Branch Visual & Functional Verification
@@ -253,6 +253,16 @@ python services/orchestrator/browser_agent.py --project my-app "Open the homepag
 ```
 
 The service builds and runs a managed copy of the app for the Playwright session. The command reports whether the task completed and closes the session. Open the dashboard's **Agent** tab to follow the run and expand the screenshot action to open the saved image. Use `--model` to select another installed Ollama model.
+
+## Inspect API changes on demand
+
+The backend updates the code graph when watched files are saved. Run the API change tool explicitly to read the latest affected endpoints from that graph.
+
+```sh
+python services/orchestrator/main.py --inspect-api-changes --project my-app
+```
+
+This command queries the local backend and prints JSON. API contract testing remains a separate tool in the backend.
 
 ### Verify predefined sample-app browser requirements
 
