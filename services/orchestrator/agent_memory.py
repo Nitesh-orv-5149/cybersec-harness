@@ -1,5 +1,5 @@
 """Real agent-memory client: the harness's Mongo-backed /api/projects/:id/agent/* API
-(services/service/src/agentMemory.ts), not a local stand-in.
+(services/backend/memory/service.ts), not a local stand-in.
 
 Every stored memory's content is prefixed with a machine-readable verdict tag ("[clean] " or
 "[finding] "), so "has this tool already cleared this exact subject" is a deterministic string

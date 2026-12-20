@@ -4,12 +4,12 @@
   "version": "0.1.0",
   "description": "Continuous code impact graph + live website verification (working name, not final branding)",
   "workspaces": [
-    "services/service",
+    "services/backend",
     "services/dashboard"
   ],
   "scripts": {
-    "build": "npm run build -w @workbench/dashboard && npm run build -w @workbench/service",
-    "start": "node --env-file=.env services/service/dist/cli.js",
+    "build": "npm run build -w @workbench/dashboard && npm run build -w @workbench/backend",
+    "start": "node --env-file=.env services/backend/dist/cli.js",
     "test": "npm test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present"
   }

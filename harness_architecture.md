@@ -6,9 +6,10 @@ CyberSec Harness runs from this repository and opens a separate application fold
 services/
   dashboard/     React interface
   orchestrator/  Python agent and verification workflows
-  service/       Node.js API, project lifecycle, and execution engine
+  backend/       Node.js API, project lifecycle, and execution engine
 docs/           Project references and historical plans
 examples/       Example configuration for external targets
+test/           Backend tests and fixtures
 ```
 
 ## How a request moves through the harness
@@ -18,22 +19,23 @@ examples/       Example configuration for external targets
 3. For an assigned browser task, the Python orchestrator sends structured actions to the Node service, which runs Playwright and returns the current page observation. Ollama chooses actions in the free-form browser workflow. The predefined verification workflow uses fixed checks and prompts before the optional additional step.
 4. The service owns the managed local app process, browser session, result storage, and screenshot artifacts.
 
-## Inside `services/service`
+## Inside `services/backend`
 
 | Path | Job |
 |---|---|
-| `src/cli.ts` | Starts the service and registers project folders passed on the command line. |
-| `src/server.ts` | Defines HTTP routes and WebSocket updates and serves the built dashboard. |
-| `src/project.ts` | Manages one monitored project, including file watching, graph refreshes, and run lifecycle. |
-| `src/config.ts` | Validates the harness settings and the target's workbench configuration. |
-| `src/analyzer/` | Parses JavaScript and TypeScript, links routes and code symbols, and answers impact and reachability queries. |
-| `src/browserAgent/` | Runs interactive Playwright sessions. Routes validate actions, sessions own the browser, scope restricts requests to the managed local origin, and observation and telemetry modules return page evidence. |
-| `src/browser.ts`, `src/compare.ts` | Run configured browser scenarios and compare baseline and candidate results. |
-| `src/snapshots.ts`, `src/runner.ts` | Capture source snapshots and start and stop managed copies using approved project commands. |
-| `src/security/` | Contains the dependency, secret, infrastructure, API, and web scanner adapters. Shared code manages tool readiness, execution, and finding correlation. |
-| `src/findings.ts` | Produces findings from graph observations and application run results. |
-| `src/agentMemory.ts`, `src/store/` | Expose agent run and memory endpoints and manage MongoDB collections, schemas, and queries. |
-| `test/` | Contains service tests and small test-specific fixtures. Some tests opt in to the separate sample app. |
+| `cli.ts`, `server.ts` | Start the backend, register targets, expose HTTP and WebSocket updates, and serve the built dashboard. |
+| `config.ts`, `workspace/` | Validate project settings, watch files, capture snapshots, and manage local target processes. |
+| `tools/code-analysis/` | Parse JavaScript and TypeScript, link routes and code symbols, and answer impact and reachability queries. |
+| `tools/browser/playwright/` | Run interactive sessions and configured scenarios, enforce the local target boundary, and return page observations and telemetry. |
+| `tools/api/` | Integrate API contract checking. |
+| `tools/security/` | Integrate dependency, secret, infrastructure, and web scanners. Shared code manages readiness, execution, and finding correlation. |
+| `verification/`, `findings.ts` | Compare browser results and build findings from graph observations and application runs. |
+| `memory/` | Implement agent runs, events, and project-scoped recall using the existing persistence layer. |
+| `store/` | Manage the existing MongoDB connection and project data. |
+
+Backend tests and fixtures live in the repository's root `test/` folder. Some tests opt in to the separate sample app.
+
+[Future shared per-user storage](docs/future/user_storage.md) is separate from the current agent memory.
 
 ## Inside the other services
 

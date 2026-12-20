@@ -87,7 +87,7 @@ flowchart TD
 ```
 
 ### Component Breakdown
-- **AST Code Reachability Engine (`services/service`):** Employs the TypeScript compiler API to extract semantic symbols, endpoint registrations, middleware chains, and tainted dataflows toward sensitive sinks (e.g., `db.query`, file writes, shell exec).
+- **AST Code Reachability Engine (`services/backend`):** Employs the TypeScript compiler API to extract semantic symbols, endpoint registrations, middleware chains, and tainted dataflows toward sensitive sinks (e.g., `db.query`, file writes, shell exec).
 - **Security Scanner Suite:** Aggregates static and dynamic tools into unified canonical findings:
   - *Dependencies:* OSV.dev API, OSV-Scanner, npm audit, Trivy.
   - *Secrets:* Gitleaks 8.19+ (with regex redaction and entropy scoring).
@@ -266,7 +266,7 @@ The baseline checks that the homepage renders successfully and that only passive
 
 ## Tests with the external sample app
 
-Run `npm test` for the harness tests. Set `WORKBENCH_TEST_SAMPLE_APP` to the absolute path of the external sample app to include tests that depend on its exact code, routes, and pages. The browser verification integration also needs `WORKBENCH_TEST_PYTHON` set to a Python interpreter with the orchestrator requirements installed, plus Playwright Chromium or Chrome.
+Run `npm test` for the harness tests. The backend suite and its fixtures are in the root `test/` folder. Set `WORKBENCH_TEST_SAMPLE_APP` to the absolute path of the external sample app to include tests that depend on its exact code, routes, and pages. The browser verification integration also needs `WORKBENCH_TEST_PYTHON` set to a Python interpreter with the orchestrator requirements installed, plus Playwright Chromium or Chrome.
 
 ## User Flow Edge Cases & How We Solved Them
 
