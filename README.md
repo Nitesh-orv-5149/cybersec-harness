@@ -242,11 +242,13 @@ Keep the target in its own folder. Install its dependencies there and configure 
 npm run start -- --project ../my-app
 ```
 
-Open the dashboard at [127.0.0.1:4317](http://127.0.0.1:4317). The **Compare** tab lets you approve the target's configured build and start commands before managed browser runs.
+Open the dashboard at [127.0.0.1:4317](http://127.0.0.1:4317).
+
+In the new **Agent workspace**, select a registered project to see its recorded activity and open findings. For `sample-app`, review and approve the app commands there, then select **Run homepage check**. The backend uses the orchestrator's `.venv` to run the predefined Playwright check and records the result in MongoDB.
 
 ## Run an assigned browser task
 
-With the harness service monitoring your external app and Ollama running, approve the project's build and start commands in the dashboard's **Compare** tab. Then assign a UI task from the orchestrator's Python environment.
+With the harness service monitoring your external app and Ollama running, select the project and approve its build and start commands in the **Agent workspace**. Then assign a UI task from the orchestrator's Python environment.
 
 ```sh
 python services/orchestrator/browser_agent.py --project my-app "Open the homepage and take a screenshot"
@@ -266,7 +268,7 @@ This command queries the local backend and prints JSON. API contract testing rem
 
 ### Verify predefined sample-app browser requirements
 
-The predefined Orders checks are specific to the separately maintained `sample-app`. Start the harness with `npm run start -- --project ../sample-app`. Then approve the project's build and start commands in **Compare** and run:
+The predefined Orders checks are specific to the separately maintained `sample-app`. Start the harness with `npm run start -- --project ../sample-app`. Then approve the project's build and start commands in the **Agent workspace** and run:
 
 ```sh
 python services/orchestrator/main.py --verify-browser --project sample-app

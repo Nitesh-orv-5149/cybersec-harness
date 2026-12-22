@@ -17,6 +17,8 @@ import { newId } from './util.js';
 import { log } from './log.js';
 import { registerAgentRoutes } from './memory/service.js';
 import { registerBrowserAgentRoutes } from './tools/browser/playwright/routes.js';
+import { runHomepageVerification } from './browser-verification.js';
+import { runAgentFindIssues } from './agent-runner.js';
 
 export class Service {
   readonly store: Store;
@@ -24,6 +26,13 @@ export class Service {
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private clients = new Set<WebSocket>();
+  private homepageVerification: AbortController | null = null;
+  private findIssuesJobs = new Map<string, { abort: AbortController; scope: string; startedAt: string; lastError: string | null }>();
+  private findIssuesLastError = new Map<string, string | null>();
+  private urlAgentJob: { abort: AbortController; scope: string; targetUrl: string; startedAt: string } | null = null;
+  private urlAgentLastError: string | null = null;
+  private urlAgentEvents: Array<{ _id: string; type: string; title: string; detail?: string | null; severity?: string | null; tool?: string | null; endpoint?: string | null; at: string }> = [];
+  private urlAgentFindings: Array<{ _id: string; title: string; explanation: string[]; suggestedNextStep?: string; severity: string }> = [];
 
   constructor(readonly cfg: ServiceConfig) {
     this.store = new Store(cfg.mongoUri, cfg.mongoDb);
@@ -78,6 +87,137 @@ export class Service {
     })));
 
     app.get('/api/projects', h(() => [...this.sessions.values()].map((s) => s.status())));
+
+    // ---- Standalone target-URL agent runs (when no local project folder is registered) ----
+    app.post('/api/agent/find-issues', h(async (req, res) => {
+      if (this.urlAgentJob) throw Object.assign(new Error('A security agent run is already in progress.'), { status: 409 });
+      const { scope, targetUrl } = z.object({
+        scope: z.string().trim().min(1, 'Enter a security scope to investigate.').max(2000),
+        targetUrl: z.string().trim().min(1).max(500),
+      }).parse(req.body ?? {});
+      if (!/^http:\/\/(?:localhost|127\.0\.0\.1):([0-9]{1,5})(\/.*)?$/i.test(targetUrl)) {
+        throw Object.assign(new Error('Target URL must be a local app URL such as http://localhost:3000.'), { status: 400 });
+      }
+      const controller = new AbortController();
+      const startedAt = new Date().toISOString();
+      this.urlAgentLastError = null;
+      this.urlAgentEvents = [];
+      this.urlAgentFindings = [];
+      this.urlAgentJob = { abort: controller, scope, targetUrl, startedAt };
+
+      void runAgentFindIssues({
+        port: this.cfg.port,
+        scope,
+        targetUrl,
+        signal: controller.signal,
+      }).catch((err: Error) => {
+        this.urlAgentLastError = err.message;
+        this.urlAgentEvents.push({
+          _id: newId('age'),
+          type: 'info',
+          severity: 'high',
+          title: `Security agent stopped: ${err.message}`,
+          at: new Date().toISOString(),
+        });
+      }).finally(() => {
+        this.urlAgentJob = null;
+      });
+
+      res.status(202);
+      return { status: 'running', scope, targetUrl, startedAt };
+    }));
+
+    app.get('/api/agent/find-issues/status', h(() => ({
+      running: !!this.urlAgentJob,
+      scope: this.urlAgentJob?.scope ?? null,
+      startedAt: this.urlAgentJob?.startedAt ?? null,
+      lastError: this.urlAgentLastError,
+    })));
+
+    app.post('/api/agent/find-issues/cancel', h(() => {
+      if (!this.urlAgentJob) return { cancelled: false };
+      this.urlAgentJob.abort.abort();
+      return { cancelled: true };
+    }));
+
+    app.post('/api/agent/events', h((req, res) => {
+      const body = z.object({
+        type: z.enum(['change', 'decision', 'tool_result', 'scan', 'info', 'memory']),
+        endpoint: z.string().nullish(),
+        tool: z.string().nullish(),
+        severity: z.enum(['high', 'medium', 'low', 'info', 'unknown']).nullish(),
+        title: z.string().max(500),
+        detail: z.string().max(4000).nullish(),
+      }).parse(req.body ?? {});
+      const doc = { _id: newId('age'), at: new Date().toISOString(), ...body };
+      this.urlAgentEvents.push(doc);
+      if (this.urlAgentEvents.length > 200) this.urlAgentEvents.shift();
+      res.status(202);
+      return { id: doc._id };
+    }));
+
+    app.get('/api/agent/events', h((req) => {
+      const limit = Math.min(500, Number(req.query.limit) || 50);
+      return this.urlAgentEvents.slice(-limit);
+    }));
+
+    app.post('/api/agent/findings', h((req, res) => {
+      const body = z.object({
+        title: z.string().trim().min(1).max(300),
+        severity: z.enum(['high', 'medium', 'low', 'info']).default('medium'),
+        explanation: z.array(z.string().max(1000)).min(1),
+        suggestedNextStep: z.string().max(1000).optional(),
+        tool: z.string().max(100).optional(),
+        endpoint: z.string().max(300).optional(),
+      }).parse(req.body ?? {});
+      const id = `agf_${sha256(`${body.tool ?? 'agent'}|${body.endpoint ?? ''}|${body.title}`).slice(0, 20)}`;
+      const existing = this.urlAgentFindings.findIndex((f) => f._id === id);
+      const doc = { _id: id, title: body.title, severity: body.severity, explanation: body.explanation, suggestedNextStep: body.suggestedNextStep };
+      if (existing >= 0) this.urlAgentFindings[existing] = doc;
+      else this.urlAgentFindings.push(doc);
+      res.status(201);
+      return { id };
+    }));
+
+    app.get('/api/agent/findings', h(() => this.urlAgentFindings));
+
+    app.post('/api/local-target', h(async (req, res) => {
+      const { url } = z.object({ url: z.string().trim().max(128) }).parse(req.body);
+      const match = /^http:\/\/(?:localhost|127\.0\.0\.1):([0-9]{1,5})\/?$/i.exec(url);
+      const port = Number(match?.[1]);
+      if (!port || port > 65535 || port === this.cfg.port) {
+        return res.status(400).json({ error: 'Enter a local app URL such as http://localhost:3000.' });
+      }
+      const origin = `http://127.0.0.1:${port}`;
+      try {
+        const page = await fetch(origin, { redirect: 'manual', signal: AbortSignal.timeout(4000) });
+        const reader = page.body?.getReader();
+        try {
+          if (page.status >= 300 && page.status < 400) {
+            return res.status(502).json({ error: 'The app redirected its homepage.' });
+          }
+          if (!page.ok) return res.status(502).json({ error: `The app returned HTTP ${page.status}.` });
+
+          let name: string | undefined;
+          if (reader && page.headers.get('content-type')?.includes('text/html')) {
+            const decoder = new TextDecoder();
+            let html = '';
+            while (html.length < 16384) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              html += decoder.decode(value, { stream: true });
+              name = /<title\b[^>]*>([^<]*)<\/title\s*>/i.exec(html)?.[1]?.trim().slice(0, 160);
+              if (name || /<\/head\s*>/i.test(html)) break;
+            }
+          }
+          return { name: name || `localhost:${port}` };
+        } finally {
+          void reader?.cancel().catch(() => {});
+        }
+      } catch {
+        return res.status(502).json({ error: 'Could not reach the local app. Check that it is running.' });
+      }
+    }));
 
     app.post('/api/projects', h(async (req) => {
       const body = z.object({ root: z.string().min(1), monitor: z.boolean().default(true) }).parse(req.body);
@@ -285,11 +425,130 @@ export class Service {
       return rows.reverse(); // oldest-first for a readable log
     }));
 
+    app.post('/api/projects/:id/agent/verify-homepage', h(async (req) => {
+      z.object({}).strict().parse(req.body ?? {});
+      const s = this.session(req);
+      const approval = s.runApprovedForTargets();
+      if (s.name !== 'sample-app') throw Object.assign(new Error('This homepage verification requires the sample-app project.'), { status: 409 });
+      if (!approval.ok) throw Object.assign(new Error(approval.reason!), { status: 409 });
+      if (this.homepageVerification) throw Object.assign(new Error('Homepage verification is already running.'), { status: 409 });
+      if (!this.store.available) throw Object.assign(new Error('MongoDB is unavailable. Verification requires run storage.'), { status: 503 });
+      const controller = new AbortController();
+      this.homepageVerification = controller;
+      try {
+        await runHomepageVerification(s.id, this.cfg.port, controller.signal);
+        return { status: 'completed' };
+      } finally {
+        this.homepageVerification = null;
+      }
+    }));
+
     app.post('/api/projects/:id/agent/events/clear', h(async (req) => {
       const s = this.session(req);
       const { deletedCount } = await this.store.col('agent_activity').deleteMany({ projectId: s.id });
       this.broadcast({ kind: 'agent', projectId: s.id, at: new Date().toISOString() });
       return { deleted: deletedCount };
+    }));
+
+    app.post('/api/projects/:id/agent/find-issues', h(async (req, res) => {
+      const s = this.session(req);
+      if (!this.store.available) throw Object.assign(new Error('MongoDB is unavailable. Security agent runs require run storage.'), { status: 503 });
+      if (this.findIssuesJobs.has(s.id)) throw Object.assign(new Error('A security agent run is already in progress for this project.'), { status: 409 });
+      const { scope, targetUrl } = z.object({
+        scope: z.string().trim().min(1, 'Enter a security scope to investigate.').max(2000),
+        targetUrl: z.string().trim().max(500).optional(),
+      }).parse(req.body ?? {});
+
+      const controller = new AbortController();
+      const startedAt = new Date().toISOString();
+      this.findIssuesLastError.set(s.id, null);
+      this.findIssuesJobs.set(s.id, { abort: controller, scope, startedAt, lastError: null });
+      this.broadcast({ kind: 'agent', projectId: s.id, at: startedAt });
+
+      void runAgentFindIssues({
+        projectId: s.id,
+        port: this.cfg.port,
+        scope,
+        targetUrl: targetUrl || undefined,
+        signal: controller.signal,
+      }).catch(async (err: Error) => {
+        this.findIssuesLastError.set(s.id, err.message);
+        if (this.store.available) {
+          await this.store.col('agent_activity').insertOne({
+            _id: newId('age') as never,
+            projectId: s.id,
+            at: new Date(),
+            type: 'info',
+            severity: 'high',
+            title: `Security agent stopped: ${err.message}`,
+          }).catch(() => {});
+        }
+      }).finally(() => {
+        this.findIssuesJobs.delete(s.id);
+        this.broadcast({ kind: 'agent', projectId: s.id, at: new Date().toISOString() });
+      });
+
+      res.status(202);
+      return { status: 'running', scope, startedAt };
+    }));
+
+    app.get('/api/projects/:id/agent/find-issues/status', h((req) => {
+      const s = this.session(req);
+      const job = this.findIssuesJobs.get(s.id);
+      return {
+        running: !!job,
+        scope: job?.scope ?? null,
+        startedAt: job?.startedAt ?? null,
+        lastError: this.findIssuesLastError.get(s.id) ?? null,
+      };
+    }));
+
+    app.post('/api/projects/:id/agent/find-issues/cancel', h((req) => {
+      const s = this.session(req);
+      const job = this.findIssuesJobs.get(s.id);
+      if (!job) return { cancelled: false };
+      job.abort.abort();
+      return { cancelled: true };
+    }));
+
+    app.post('/api/projects/:id/agent/findings', h(async (req, res) => {
+      const s = this.session(req);
+      const body = z.object({
+        title: z.string().trim().min(1).max(300),
+        severity: z.enum(['high', 'medium', 'low', 'info']).default('medium'),
+        explanation: z.array(z.string().max(1000)).min(1),
+        suggestedNextStep: z.string().max(1000).optional(),
+        tool: z.string().max(100).optional(),
+        endpoint: z.string().max(300).optional(),
+        evidence: z.record(z.unknown()).optional(),
+      }).parse(req.body ?? {});
+      const rank: Record<string, number> = { high: 3, medium: 2, low: 1, info: 0 };
+      const id = `agf_${sha256(`${s.id}|${body.tool ?? 'agent'}|${body.endpoint ?? ''}|${body.title}`).slice(0, 20)}`;
+      const now = new Date();
+      await this.store.col('graph_findings').updateOne(
+        { _id: id as never },
+        {
+          $set: {
+            projectId: s.id,
+            source: 'agent',
+            category: body.tool ?? 'agent_probe',
+            classification: 'observed',
+            severity: body.severity,
+            severityRank: rank[body.severity] ?? 2,
+            title: body.title,
+            explanation: body.explanation,
+            suggestedNextStep: body.suggestedNextStep ?? 'Review the evidence and remediate the affected endpoint or code.',
+            evidence: body.evidence ?? {},
+            status: 'open',
+            lastSeenAt: now,
+          },
+          $setOnInsert: { firstSeenAt: now, nodes: [], edges: [], paths: [], locations: [], confidence: 'medium', limitations: [] },
+        },
+        { upsert: true },
+      );
+      this.broadcast({ kind: 'findings', projectId: s.id, at: now.toISOString() });
+      res.status(201);
+      return { id };
     }));
 
     app.get('/api/projects/:id/findings/:fid/observations', h(async (req) => {
@@ -453,6 +712,11 @@ export class Service {
   }
 
   async stop() {
+    this.homepageVerification?.abort();
+    this.urlAgentJob?.abort.abort();
+    this.urlAgentJob = null;
+    for (const job of this.findIssuesJobs.values()) job.abort.abort();
+    this.findIssuesJobs.clear();
     for (const s of this.sessions.values()) await s.dispose();
     for (const c of this.clients) c.close();
     await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));

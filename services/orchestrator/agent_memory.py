@@ -77,13 +77,14 @@ def remember(project_id: str, run_id: str, subject_type: str, subject_key: str, 
         return {}
 
 
-def already_clean(project_id: str, subject_type: str, subject_key: str) -> bool:
-    """True iff the most recent active memory for this subject says verdict 'clean'.
+def already_clean(project_id: str, subject_type: str, subject_key: str, fingerprint: str = "") -> bool:
+    """True iff the most recent active memory for this subject says verdict 'clean' for this exact code.
+    A clean memory is stamped "@<fingerprint>" of the code it was checked against, so changed code is re-probed.
     `recall` is already sorted by updatedAt desc, so the first clean/finding-tagged memory wins."""
     for m in recall(project_id, subject_type, subject_key):
         content = m.get("content", "")
         if content.startswith("[clean] "):
-            return True
+            return content.endswith(f"@{fingerprint}")
         if content.startswith("[finding] "):
             return False
     return False

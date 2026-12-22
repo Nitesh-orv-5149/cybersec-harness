@@ -122,11 +122,16 @@ describe.skipIf(!python || !sampleApp)('standalone Python browser verification t
       });
       expect(exchanges).toEqual([]);
       expect(running).toEqual([]);
+      const runHomepage = (body: object) => fetch(`${projectUrl}/agent/verify-homepage`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      expect((await runHomepage({})).status).toBe(409);
+      expect(running).toEqual([]);
       await project.approveRunConfig(loadProjectConfig(root).runHash!);
-      const denied = await exec(python!, [
-        '-B', 'services/orchestrator/main.py', '--verify-browser', '--project', project.id, '--service-port', String(port),
-      ], options);
-      expect(denied.stdout).toContain('Baseline verified. Additional check skipped');
+      expect((await runHomepage({ prompt: 'Open the homepage' })).status).toBe(400);
+      const denied = await runHomepage({});
+      expect(denied.status).toBe(200);
+      expect(await denied.json()).toEqual({ status: 'completed' });
       const deniedExchanges = exchanges.splice(0);
       expect(deniedExchanges.map(({ route, body }) => body.action ?? route)).toEqual([...baselineActions, 'close']);
       const deniedEvents = await readEvents();

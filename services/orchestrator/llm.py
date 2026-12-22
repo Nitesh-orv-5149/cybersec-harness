@@ -72,3 +72,109 @@ def choose_tools(endpoint: dict, available: list[str], memories: list[dict] | No
     except (requests.RequestException, KeyError, ValueError, json.JSONDecodeError) as e:
         print(f"[llm] could not get a decision ({e}), running all available tools")
         return list(available), f"fallback: model unreachable ({type(e).__name__})"
+
+
+FULL_ARSENAL_MENU = """CyberSec Agent Tool Arsenal:
+Static & Source Analysis:
+- ast_reachability: inspects the TypeScript/JS AST call graph for tainted dataflows reaching sensitive sinks (SQL, command exec, path traversal, SSRF, DOM XSS)
+- secret_scan: greps project source files for hardcoded secrets, tokens, passwords, and API keys
+- gitleaks: runs Gitleaks secret scanner across the project repository
+- checkov: runs Checkov Infrastructure-as-Code (Docker, K8s, Terraform) security checks
+
+Dependency Vulnerability Scanners:
+- osv-api: queries OSV.dev advisory database for vulnerable dependencies
+- npm-audit: runs npm audit against the project's lockfile
+- osv-scanner: runs OSV-Scanner binary over project dependencies
+- trivy: runs Trivy vulnerability scanner over the dependency tree
+
+Dynamic Endpoint & Web Probes:
+- auth_probe: tests HTTP endpoints without authentication headers to detect missing auth controls
+- sqli_probe: sends quote-breaking SQL injection payloads to parameterized endpoints
+- security_headers_probe: audits HTTP response headers for missing security hardening headers
+- schemathesis: runs Schemathesis OpenAPI schema fuzzing against the API
+- nuclei: runs Nuclei DAST vulnerability templates against the target web app
+"""
+
+
+def plan_scope_investigation(
+    scope: str,
+    context: dict,
+    available: list[str],
+    memories: list[dict] | None = None,
+) -> tuple[list[str], str]:
+    """Ask the CyberSec Agent LLM which tools from the full arsenal to run for the user's scope.
+    Returns (chosen_tools, reason)."""
+    endpoints_summary = ", ".join(
+        f"{e['method']} {e['path']}" for e in (context.get("endpoints") or [])[:25]
+    ) or "none discovered"
+    target_url = context.get("target_url") or "not connected"
+    project_name = context.get("project_name") or "unknown"
+
+    mem_lines = []
+    for m in (memories or [])[:10]:
+        mem_lines.append(f"- {m.get('content', '')}")
+    mem_block = ("\nRelevant prior memories:\n" + "\n".join(mem_lines) + "\n") if mem_lines else ""
+
+    prompt = (
+        f"{FULL_ARSENAL_MENU}{mem_block}\n"
+        f"Project: {project_name}\n"
+        f"Connected target URL: {target_url}\n"
+        f"Known endpoints: {endpoints_summary}\n"
+        f"User security scope: {scope!r}\n\n"
+        f"Available tools right now: {available}\n"
+        'Reply with ONLY a JSON array of tool names from the available list to run to find vulnerabilities for this scope, e.g. ["ast_reachability", "auth_probe", "gitleaks"]. '
+        "Select every relevant available tool; do not explain."
+    )
+    try:
+        res = requests.post(
+            OLLAMA_URL,
+            json={"model": MODEL, "messages": [{"role": "user", "content": prompt}], "stream": False},
+            timeout=60,
+        )
+        res.raise_for_status()
+        content = res.json()["message"]["content"]
+        names = json.loads(content[content.index("["): content.rindex("]") + 1])
+        chosen = [n for n in names if isinstance(n, str) and n in available]
+        if chosen:
+            return chosen, f"llm: {MODEL}"
+        return list(available), f"fallback: {MODEL} returned no valid tool names"
+    except (requests.RequestException, KeyError, ValueError, json.JSONDecodeError) as e:
+        print(f"[llm] could not get a scope decision ({e}), running all available tools")
+        return list(available), f"fallback: model unreachable ({type(e).__name__})"
+
+
+def suggest_endpoints_for_scope(scope: str, target_url: str) -> list[dict]:
+    """When no AST graph is available, ask the LLM for likely HTTP endpoints matching the user's scope."""
+    prompt = (
+        f"Target web application URL: {target_url}\n"
+        f"User security scope: {scope!r}\n\n"
+        "List up to 8 likely HTTP endpoints (method + path) on this app that match the scope.\n"
+        'Reply with ONLY a JSON array of objects like [{"method": "GET", "path": "/api/Orders"}, {"method": "POST", "path": "/api/BasketItems"}]. '
+        "Include parameterized paths using :id where relevant; do not explain."
+    )
+    try:
+        res = requests.post(
+            OLLAMA_URL,
+            json={"model": MODEL, "messages": [{"role": "user", "content": prompt}], "stream": False},
+            timeout=45,
+        )
+        res.raise_for_status()
+        content = res.json()["message"]["content"]
+        items = json.loads(content[content.index("["): content.rindex("]") + 1])
+        eps = [
+            {"method": str(x.get("method", "GET")).upper(), "path": str(x["path"])}
+            for x in items
+            if isinstance(x, dict) and isinstance(x.get("path"), str) and x["path"].startswith("/")
+        ]
+        if eps:
+            return eps[:8]
+    except (requests.RequestException, KeyError, ValueError, json.JSONDecodeError):
+        pass
+    return [
+        {"method": "GET", "path": "/"},
+        {"method": "GET", "path": "/api/Orders"},
+        {"method": "GET", "path": "/api/Orders/:id"},
+        {"method": "GET", "path": "/api/BasketItems"},
+        {"method": "GET", "path": "/rest/basket/1"},
+        {"method": "GET", "path": "/rest/products/search"},
+    ]

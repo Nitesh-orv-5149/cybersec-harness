@@ -5,7 +5,8 @@
   "description": "Continuous code impact graph + live website verification (working name, not final branding)",
   "workspaces": [
     "services/backend",
-    "services/dashboard"
+    "services/dashboard",
+    "services/dashboard-old"
   ],
   "scripts": {
     "build": "npm run build -w @workbench/dashboard && npm run build -w @workbench/backend",
