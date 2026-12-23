@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 export interface FindIssuesOptions {
   projectId?: string;
+  runId: string;
   port: number;
   scope: string;
   targetUrl?: string;
@@ -27,6 +28,8 @@ export function runAgentFindIssues(opts: FindIssuesOptions): Promise<void> {
     '-B',
     path.join(orchestrator, 'main.py'),
     '--find-issues',
+    '--run-id',
+    opts.runId,
     '--service-port',
     String(opts.port),
     '--scope',

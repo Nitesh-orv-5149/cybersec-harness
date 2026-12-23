@@ -27,6 +27,7 @@ function activityHeading(event: Activity) {
   if (/^Starting\b/i.test(event.title)) return 'Starting investigation';
   if (/^Identified\b/i.test(event.title)) return 'Endpoint discovery';
   if (/^Completed\b/i.test(event.title)) return 'Investigation complete';
+  if (/^Investigation ended\b/i.test(event.title)) return 'Run summary';
   if (event.type === 'decision') return 'Tool selection';
   if (event.type === 'scan') return 'Scan progress';
   if (event.type === 'error') return 'Run error';
@@ -39,13 +40,32 @@ interface Finding {
   explanation: string[];
   suggestedNextStep?: string;
   severity: string;
+  classification?: string;
 }
 
 interface AgentStatus {
   running: boolean;
+  runId: string | null;
   scope: string | null;
   startedAt: string | null;
   lastError: string | null;
+}
+
+interface SavedRun {
+  _id: string;
+  goal: string;
+  targetOrigin?: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  startedAt: string;
+  summary?: string;
+  error?: string;
+  errorCount: number;
+  eventCount: number;
+}
+
+interface RunTrace {
+  run: SavedRun;
+  events: { _id: string; tool?: string; type: string; status: string; outputSummary?: string; input?: { scanRunId?: string } }[];
 }
 
 interface Poll<T> { url: string; data?: T; error?: string }
@@ -60,7 +80,7 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
-function usePoll<T>(url: string | null) {
+function usePoll<T>(url: string | null, revision = 0) {
   const [result, setResult] = useState<Poll<T>>();
   useEffect(() => {
     if (!url) return;
@@ -79,8 +99,88 @@ function usePoll<T>(url: string | null) {
     }
     void refresh();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [url]);
+  }, [url, revision]);
   return result?.url === url ? result : undefined;
+}
+
+function RunHistory({ agentBase, activeId, initialRunId }: { agentBase: string; activeId?: string | null; initialRunId?: string }) {
+  const [selectedId, setSelectedId] = useState(initialRunId);
+  const [page, setPage] = useState(0);
+  const [revision, setRevision] = useState(0);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState('');
+  const history = usePoll<SavedRun[]>(`${agentBase}/runs?page=${page}`, revision);
+  const traceUrl = selectedId ? `${agentBase}/runs/${encodeURIComponent(selectedId)}` : null;
+  const trace = usePoll<RunTrace>(traceUrl);
+  const detail = trace?.data;
+
+  async function deleteRun(item: SavedRun) {
+    if (deleting || item._id === activeId || item.status === 'running') return;
+    if (!window.confirm(`Delete this saved run and its trace?\n\n${item.goal}`)) return;
+    setDeleting(true);
+    setError('');
+    try {
+      await request(`${agentBase}/runs/${encodeURIComponent(item._id)}`, { method: 'DELETE' });
+      if (selectedId === item._id) setSelectedId(undefined);
+      setRevision((current) => current + 1);
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  return (
+    <div className="history-content">
+      {error && <p className="action-error" role="alert">{error}</p>}
+      {history?.data?.length ? (
+        <ul className="run-history-list">
+          {history.data.map((item) => (
+            <li key={item._id}>
+              <button className="run-history-entry" type="button" aria-pressed={selectedId === item._id}
+                disabled={deleting} onClick={() => setSelectedId(item._id)}>
+                <strong>{item.goal}</strong>
+                <span>{new Date(item.startedAt).toLocaleString()} · {item.status}{item.targetOrigin && ` · ${item.targetOrigin}`}</span>
+              </button>
+              <button type="button" className="history-action delete-run" aria-label={`Delete ${item.goal}, ${new Date(item.startedAt).toLocaleString()}`}
+                disabled={deleting || item.status === 'running' || item._id === activeId} onClick={() => void deleteRun(item)}>Delete</button>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="history-note">{history?.error ?? (history ? 'No saved runs on this page.' : 'Loading saved runs…')}</p>}
+      {(page > 0 || history?.data?.length === 50) && (
+        <nav className="history-actions" aria-label="Run history pages">
+          <button className="history-action" type="button" disabled={!page || deleting} onClick={() => setPage(page - 1)}>Newer</button>
+          <button className="history-action" type="button" disabled={history?.data?.length !== 50 || deleting} onClick={() => setPage(page + 1)}>Older</button>
+        </nav>
+      )}
+      {traceUrl && (
+        <section className="run-trace" aria-label="Selected run">
+          {detail ? (
+            <>
+              <h3>{detail.run.goal}</h3>
+              <p className="history-note">{detail.run._id} · {detail.run.status}</p>
+              {detail.run.summary && <p>{detail.run.summary}</p>}
+              {detail.run.error && <p className="action-error">{detail.run.error}</p>}
+              {detail.run.errorCount > 0 && <p className="history-note">{detail.run.errorCount} recorded error(s)</p>}
+              {detail.events.length ? (
+                <ol className="steps">
+                  {detail.events.map((step) => (
+                    <li className="step" key={step._id}>
+                      <strong>{step.tool ?? step.type} · {step.status}</strong>
+                      {step.outputSummary && <p>{step.outputSummary}</p>}
+                      {step.input?.scanRunId && <p>Scan run {step.input.scanRunId}</p>}
+                    </li>
+                  ))}
+                </ol>
+              ) : <p className="history-note">No saved trace events.</p>}
+              {detail.run.eventCount > detail.events.length && <p className="history-note">Some events are missing from this view.</p>}
+            </>
+          ) : <p className="history-note">{trace?.error ?? 'Loading run trace…'}</p>}
+        </section>
+      )}
+    </div>
+  );
 }
 
 export function AgentWorkspace() {
@@ -101,30 +201,27 @@ export function AgentWorkspace() {
   const [localName, setLocalName] = useState('');
   const [localError, setLocalError] = useState('');
   const [connecting, setConnecting] = useState(false);
-  const [projectId, setProjectId] = useState(() => new URLSearchParams(location.search).get('project') ?? '');
+  const [projectId, setProjectId] = useState(() => new URLSearchParams(location.search).get('project'));
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [lastRun, setLastRun] = useState<{ base: string; id: string }>();
   const [scope, setScope] = useState('');
   const [pending, setPending] = useState<'approve' | 'run' | 'cancel' | null>(null);
   const [actionError, setActionError] = useState('');
 
-  const health = usePoll<{ ok: boolean }>('/api/health');
+  const health = usePoll<{ mongo: { available: boolean } }>('/api/health');
   const projects = usePoll<Project[]>('/api/projects');
-  useEffect(() => {
-    if (!projectId && projects?.data?.length) {
-      setProjectId(projects.data[0].id);
-    }
-  }, [projectId, projects?.data]);
 
-  const project = projects?.data?.find(({ id }) => id === projectId);
+  const project = projects?.data?.find(({ id }) => id === (projectId ?? projects.data?.[0]?.id));
   const path = project ? `/api/projects/${encodeURIComponent(project.id)}` : null;
-  const agentBase = path ? `${path}/agent` : (localName ? '/api/agent' : null);
-  const agentStatus = usePoll<AgentStatus>(agentBase && `${agentBase}/find-issues/status`);
-  const activity = usePoll<Activity[]>(agentBase && `${agentBase}/events?limit=50`);
+  const agentBase = path ? `${path}/agent` : '/api/agent';
+  const agentStatus = usePoll<AgentStatus>(`${agentBase}/find-issues/status`);
+  const activity = usePoll<Activity[]>(`${agentBase}/events?limit=50`);
   const findings = usePoll<Finding[]>(path ? `${path}/findings?status=open` : (localName ? '/api/agent/findings' : null));
 
   const config = project?.config;
   const isRunning = !!agentStatus?.data?.running || pending === 'run';
-  const hasTarget = (!!project && project.store.available) || !!localName;
-  const canRun = hasTarget && scope.trim().length > 0 && !isRunning && !connecting;
+  const storeAvailable = project ? project.store.available : health?.data?.mongo.available;
+  const canRun = (project || localName) && storeAvailable && scope.trim().length > 0 && !isRunning && !connecting;
 
   async function approveCommands() {
     if (!path || !config?.runHash || pending) return;
@@ -149,7 +246,7 @@ export function AgentWorkspace() {
     setPending('run');
     setActionError('');
     try {
-      await request(`${agentBase}/find-issues`, {
+      const run = await request<{ runId: string }>(`${agentBase}/find-issues`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -157,6 +254,8 @@ export function AgentWorkspace() {
           ...(localName && localUrl ? { targetUrl: localUrl.trim() } : {}),
         }),
       });
+      setLastRun({ base: agentBase, id: run.runId });
+      setHistoryOpen(false);
     } catch (error) {
       setActionError((error as Error).message);
     } finally {
@@ -195,7 +294,9 @@ export function AgentWorkspace() {
     }
   }
 
-  const displayError = actionError || agentStatus?.data?.lastError || '';
+  const displayError = actionError || agentStatus?.data?.lastError
+    || (storeAvailable === false ? 'MongoDB is unavailable. Connect it to start a saved run.' : '');
+  const activeRunId = agentStatus?.data?.runId;
 
   return (
     <>
@@ -218,25 +319,19 @@ export function AgentWorkspace() {
           </form>
         </div>
 
-        {!!projects?.data?.length && (
-          <label className="connection project-selection">
-            <span>Registered project</span>
-            <select className="connection-slot" value={project?.id ?? ''} disabled={isRunning}
-              onChange={(event) => { setProjectId(event.target.value); setActionError(''); }}>
-              <option value="">{projects?.error ? 'Backend offline' : 'Select a registered app'}</option>
-              {projects?.data?.map(({ id, name, root }) => (
-                <option key={id} value={id} title={root}>{name}</option>
-              ))}
-            </select>
-          </label>
-        )}
-
         <div className="run-layout">
           <section className="panel activity-panel" aria-labelledby="activity-title">
             <div className="panel-heading">
-              <h2 id="activity-title">Run activity</h2>
+              <h2 id="activity-title">{historyOpen ? 'Run history' : 'Run activity'}</h2>
+              <button className="history-action" type="button" aria-pressed={historyOpen} onClick={() => setHistoryOpen((open) => !open)}>
+                {historyOpen ? 'Live activity' : 'Run history'}
+              </button>
             </div>
             <div className="activity-scroll" tabIndex={0} role="region" aria-labelledby="activity-title">
+            {historyOpen ? (
+              <RunHistory key={agentBase} agentBase={agentBase} activeId={activeRunId}
+                initialRunId={activeRunId ?? (lastRun?.base === agentBase ? lastRun.id : undefined)} />
+            ) : <>
             {isRunning && <p className="findings-pending current-step" role="status">CyberSec agent is investigating…</p>}
             {activity?.data?.length ? (
               <ol className="steps">
@@ -258,7 +353,8 @@ export function AgentWorkspace() {
                   );
                 })}
               </ol>
-            ) : <p className="findings-pending">{activity?.error ?? (project ? (activity ? 'No recorded activity yet. Enter a scope and click Find issues.' : 'Loading activity…') : 'Select a project to view its activity.')}</p>}
+            ) : <p className="findings-pending">{activity?.error ?? (activity ? 'No recorded activity yet.' : 'Loading activity…')}</p>}
+            </>}
             </div>
           </section>
         </div>
@@ -308,6 +404,16 @@ export function AgentWorkspace() {
             {findingsOpen ? <path d="m6 6 12 12M18 6 6 18" /> : <><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M14 4v16m3-11h1m-1 4h1" /></>}
           </svg>
         </button>
+        <label className="connection project-selection">
+          <span>Project</span>
+          <select className="connection-slot" value={project?.id ?? ''} disabled={isRunning || !!projects?.error}
+            onChange={(event) => { setProjectId(event.target.value); setActionError(''); }}>
+            <option value="">{projects?.error ? 'Backend offline' : 'Standalone local app'}</option>
+            {projects?.data?.map(({ id, name, root }) => (
+              <option key={id} value={id} title={root}>{name}</option>
+            ))}
+          </select>
+        </label>
       <aside id="findings-sidebar" className="findings-sidebar"
         aria-labelledby="findings-title" inert={!findingsOpen}>
         <div className="panel-heading">
@@ -320,6 +426,7 @@ export function AgentWorkspace() {
               <li key={finding._id} className="finding">
                 <div>
                   <h3>{finding.title}</h3>
+                  {finding.classification === 'unverified' && <p>Unverified · Review required</p>}
                   {finding.explanation?.[0] && <p>{finding.explanation[0]}</p>}
                   {finding.suggestedNextStep && <p>{finding.suggestedNextStep}</p>}
                 </div>

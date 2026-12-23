@@ -91,8 +91,42 @@ def log_event(project_id: str | None, type: str, title: str, *, endpoint: str | 
 
 def ready_scanners(project_id: str) -> list[dict]:
     """Dependency scanners the service reports as usable right now (installed, working, network allowed)."""
-    scanners = requests.get(_url(project_id, "/security/scanners"), timeout=30).json()
+    response = requests.get(_url(project_id, "/security/scanners"), timeout=30)
+    response.raise_for_status()
+    scanners = response.json()
     return [s for s in scanners if s.get("state") == "ready"]
+
+
+def _poll_scan(url: str, run_id: str, timeout_s: int) -> dict:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        response = requests.get(url, timeout=15)
+        response.raise_for_status()
+        result = response.json()
+        run = result.get("run") if isinstance(result, dict) else None
+        if not isinstance(run, dict) or run.get("_id") != run_id or not isinstance(run.get("status"), str):
+            raise RuntimeError(f"Harness returned an invalid scan record for {run_id}")
+        if run["status"] != "running":
+            observations = result.get("observations")
+            if (observations is not None and not isinstance(observations, list)) or (
+                run["status"] == "completed" and observations is None
+            ):
+                raise RuntimeError(f"Harness returned invalid observations for {run_id}")
+            return result
+    raise RuntimeError(f"scan {run_id} still running after {timeout_s}s")
+
+
+def scan_report(run: dict, observation_count: int) -> tuple[str, str]:
+    """Map persisted scan state to the trace status without treating missing coverage as clean."""
+    state = run["status"]
+    if state == "completed":
+        status = "ok"
+    elif state in {"not_run", "not_applicable", "cancelled", "unavailable"}:
+        status = "skipped"
+    else:
+        status = "error"
+    return status, f"Scan {state}. {observation_count} observation(s) returned."
 
 
 def run_dependency_scan(project_id: str, tools: list[str], timeout_s: int = 300) -> dict:
@@ -101,13 +135,7 @@ def run_dependency_scan(project_id: str, tools: list[str], timeout_s: int = 300)
     if res.status_code != 202:
         raise RuntimeError(f"harness refused the scan (HTTP {res.status_code}): {res.text[:200]}")
     run_id = res.json()["runId"]
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        time.sleep(3)
-        result = requests.get(_url(project_id, f"/security/dependency-scans/{run_id}"), timeout=10).json()
-        if result["run"]["status"] != "running":
-            return result
-    raise RuntimeError(f"scan {run_id} still running after {timeout_s}s")
+    return _poll_scan(_url(project_id, f"/security/dependency-scans/{run_id}"), run_id, timeout_s)
 
 
 def all_endpoints(project_id: str) -> list[dict]:
@@ -167,13 +195,7 @@ def run_scan_kind(project_id: str, kind: str, *, confirm_active: bool = False, t
     if res.status_code != 202:
         raise RuntimeError(f"harness refused {kind} scan (HTTP {res.status_code}): {res.text[:200]}")
     run_id = res.json()["runId"]
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        time.sleep(3)
-        result = requests.get(_url(project_id, f"/security/runs/{run_id}"), timeout=15).json()
-        if result.get("run", {}).get("status") != "running":
-            return result
-    raise RuntimeError(f"{kind} scan {run_id} still running after {timeout_s}s")
+    return _poll_scan(_url(project_id, f"/security/runs/{run_id}"), run_id, timeout_s)
 
 
 def web_overview(project_id: str) -> dict:
@@ -195,13 +217,7 @@ def run_web_scan(project_id: str, *, mode: str = "url", url: str | None = None, 
     if res.status_code != 202:
         raise RuntimeError(f"harness refused web scan (HTTP {res.status_code}): {res.text[:200]}")
     run_id = res.json()["runId"]
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        time.sleep(3)
-        result = requests.get(_url(project_id, f"/security/web/scans/{run_id}"), timeout=15).json()
-        if result.get("run", {}).get("status") != "running":
-            return result
-    raise RuntimeError(f"web scan {run_id} still running after {timeout_s}s")
+    return _poll_scan(_url(project_id, f"/security/web/scans/{run_id}"), run_id, timeout_s)
 
 
 def record_finding(

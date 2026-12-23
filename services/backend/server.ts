@@ -11,14 +11,28 @@ import type { ServiceConfig } from './config.js';
 import { Store } from './store/mongo.js';
 import { ProjectSession } from './workspace/project.js';
 import { GraphIndex, impactOf } from './tools/code-analysis/query.js';
-import { graphFindings } from './findings.js';
+import { graphFindings, SEVERITY_RANK } from './findings.js';
 import { browserAvailable } from './tools/browser/playwright/scenario.js';
 import { newId } from './util.js';
 import { log } from './log.js';
-import { registerAgentRoutes } from './memory/service.js';
+import { AgentMemory, registerAgentRoutes, scrub } from './memory/service.js';
 import { registerBrowserAgentRoutes } from './tools/browser/playwright/routes.js';
 import { runHomepageVerification } from './browser-verification.js';
 import { runAgentFindIssues } from './agent-runner.js';
+
+const LOCAL_TARGET_HISTORY = 'local-target';
+
+function presentFinding<T extends Record<string, unknown>>(finding: T) {
+  return finding.source === 'agent' ? { ...finding, classification: 'unverified' } : finding;
+}
+
+interface FindIssuesJob {
+  abort: AbortController;
+  scope: string;
+  startedAt: string;
+  runId: string | null;
+  done?: Promise<void>;
+}
 
 export class Service {
   readonly store: Store;
@@ -27,12 +41,10 @@ export class Service {
   private wss: WebSocketServer | null = null;
   private clients = new Set<WebSocket>();
   private homepageVerification: AbortController | null = null;
-  private findIssuesJobs = new Map<string, { abort: AbortController; scope: string; startedAt: string; lastError: string | null }>();
+  private findIssuesJobs = new Map<string, FindIssuesJob>();
   private findIssuesLastError = new Map<string, string | null>();
-  private urlAgentJob: { abort: AbortController; scope: string; targetUrl: string; startedAt: string } | null = null;
-  private urlAgentLastError: string | null = null;
   private urlAgentEvents: Array<{ _id: string; type: string; title: string; detail?: string | null; severity?: string | null; tool?: string | null; endpoint?: string | null; at: string }> = [];
-  private urlAgentFindings: Array<{ _id: string; title: string; explanation: string[]; suggestedNextStep?: string; severity: string }> = [];
+  private urlAgentFindings: Array<{ _id: string; title: string; explanation: string[]; suggestedNextStep?: string; severity: string; classification: 'unverified' }> = [];
 
   constructor(readonly cfg: ServiceConfig) {
     this.store = new Store(cfg.mongoUri, cfg.mongoDb);
@@ -63,6 +75,73 @@ export class Service {
     return s;
   }
 
+  private async startFindIssues(scope: string, projectId?: string, targetUrl?: string) {
+    if (!this.store.available) throw Object.assign(new Error('MongoDB is unavailable. Agent runs require run storage.'), { status: 503 });
+    const key = projectId ?? LOCAL_TARGET_HISTORY;
+    if (this.findIssuesJobs.has(key)) throw Object.assign(new Error('An agent run is already in progress.'), { status: 409 });
+
+    const job: FindIssuesJob = { abort: new AbortController(), scope, startedAt: new Date().toISOString(), runId: null };
+    this.findIssuesJobs.set(key, job);
+    const memory = new AgentMemory(this.store);
+    try {
+      const targetOrigin = targetUrl ? URL.parse(targetUrl)?.origin : undefined;
+      const run = await memory.startRun(key, { goal: `Find issues: ${scope}`.slice(0, 1000) }, targetOrigin);
+      job.runId = run._id;
+      job.startedAt = run.startedAt.toISOString();
+      this.findIssuesLastError.delete(key);
+      if (!projectId) {
+        this.urlAgentEvents = [];
+        this.urlAgentFindings = [];
+      }
+      this.broadcast({ kind: 'agent', projectId, at: job.startedAt });
+
+      job.done = this.finishFindIssues(memory, run._id, key, job, projectId, targetUrl);
+      return { status: 'running', scope, targetUrl, startedAt: job.startedAt, runId: run._id };
+    } catch (error) {
+      this.findIssuesJobs.delete(key);
+      throw error;
+    }
+  }
+
+  private async finishFindIssues(memory: AgentMemory, runId: string, key: string, job: FindIssuesJob, projectId?: string, targetUrl?: string) {
+    let finish: { status: 'completed' | 'failed' | 'cancelled'; error?: string } = { status: 'completed' };
+    try {
+      job.abort.signal.throwIfAborted();
+      await runAgentFindIssues({ projectId, runId, port: this.cfg.port, scope: job.scope, targetUrl, signal: job.abort.signal });
+    } catch (error) {
+      finish = job.abort.signal.aborted
+        ? { status: 'cancelled' }
+        : { status: 'failed', error: scrub((error as Error).message).slice(0, 4000) };
+      if (finish.error) this.findIssuesLastError.set(key, finish.error);
+    } finally {
+      try {
+        await memory.finishRun(key, runId, finish, true);
+      } catch (error) {
+        log.error(`Could not save terminal status for agent run ${runId}: ${scrub((error as Error).message)}`);
+        this.findIssuesLastError.set(key, 'Could not save the final run status to MongoDB.');
+      }
+      this.findIssuesJobs.delete(key);
+      this.broadcast({ kind: 'agent', projectId, at: new Date().toISOString() });
+    }
+  }
+
+  private findIssuesStatus(key: string) {
+    const job = this.findIssuesJobs.get(key);
+    return {
+      running: !!job,
+      scope: job?.scope ?? null,
+      startedAt: job?.startedAt ?? null,
+      runId: job?.runId ?? null,
+      lastError: this.findIssuesLastError.get(key) ?? null,
+    };
+  }
+
+  private cancelFindIssues(key: string) {
+    const job = this.findIssuesJobs.get(key);
+    job?.abort.abort();
+    return { cancelled: !!job };
+  }
+
   app() {
     const app = express();
     const allowedHosts = new Set([`127.0.0.1:${this.cfg.port}`, `localhost:${this.cfg.port}`]);
@@ -89,8 +168,12 @@ export class Service {
     app.get('/api/projects', h(() => [...this.sessions.values()].map((s) => s.status())));
 
     // ---- Standalone target-URL agent runs (when no local project folder is registered) ----
+    const localMemory = new AgentMemory(this.store);
+    app.get('/api/agent/runs', h((req) => localMemory.listRuns(LOCAL_TARGET_HISTORY, req.query.page)));
+    app.get('/api/agent/runs/:rid', h((req) => localMemory.runTrace(LOCAL_TARGET_HISTORY, String(req.params.rid))));
+    app.delete('/api/agent/runs/:rid', h((req) => localMemory.deleteRun(LOCAL_TARGET_HISTORY, String(req.params.rid))));
+    app.post('/api/agent/runs/:rid/events', h((req) => localMemory.recordEvent(LOCAL_TARGET_HISTORY, String(req.params.rid), req.body)));
     app.post('/api/agent/find-issues', h(async (req, res) => {
-      if (this.urlAgentJob) throw Object.assign(new Error('A security agent run is already in progress.'), { status: 409 });
       const { scope, targetUrl } = z.object({
         scope: z.string().trim().min(1, 'Enter a security scope to investigate.').max(2000),
         targetUrl: z.string().trim().min(1).max(500),
@@ -98,47 +181,13 @@ export class Service {
       if (!/^http:\/\/(?:localhost|127\.0\.0\.1):([0-9]{1,5})(\/.*)?$/i.test(targetUrl)) {
         throw Object.assign(new Error('Target URL must be a local app URL such as http://localhost:3000.'), { status: 400 });
       }
-      const controller = new AbortController();
-      const startedAt = new Date().toISOString();
-      this.urlAgentLastError = null;
-      this.urlAgentEvents = [];
-      this.urlAgentFindings = [];
-      this.urlAgentJob = { abort: controller, scope, targetUrl, startedAt };
-
-      void runAgentFindIssues({
-        port: this.cfg.port,
-        scope,
-        targetUrl,
-        signal: controller.signal,
-      }).catch((err: Error) => {
-        this.urlAgentLastError = err.message;
-        this.urlAgentEvents.push({
-          _id: newId('age'),
-          type: 'info',
-          severity: 'high',
-          title: `Security agent stopped: ${err.message}`,
-          at: new Date().toISOString(),
-        });
-      }).finally(() => {
-        this.urlAgentJob = null;
-      });
-
+      const run = await this.startFindIssues(scope, undefined, targetUrl);
       res.status(202);
-      return { status: 'running', scope, targetUrl, startedAt };
+      return run;
     }));
 
-    app.get('/api/agent/find-issues/status', h(() => ({
-      running: !!this.urlAgentJob,
-      scope: this.urlAgentJob?.scope ?? null,
-      startedAt: this.urlAgentJob?.startedAt ?? null,
-      lastError: this.urlAgentLastError,
-    })));
-
-    app.post('/api/agent/find-issues/cancel', h(() => {
-      if (!this.urlAgentJob) return { cancelled: false };
-      this.urlAgentJob.abort.abort();
-      return { cancelled: true };
-    }));
+    app.get('/api/agent/find-issues/status', h(() => this.findIssuesStatus(LOCAL_TARGET_HISTORY)));
+    app.post('/api/agent/find-issues/cancel', h(() => this.cancelFindIssues(LOCAL_TARGET_HISTORY)));
 
     app.post('/api/agent/events', h((req, res) => {
       const body = z.object({
@@ -172,7 +221,7 @@ export class Service {
       }).parse(req.body ?? {});
       const id = `agf_${sha256(`${body.tool ?? 'agent'}|${body.endpoint ?? ''}|${body.title}`).slice(0, 20)}`;
       const existing = this.urlAgentFindings.findIndex((f) => f._id === id);
-      const doc = { _id: id, title: body.title, severity: body.severity, explanation: body.explanation, suggestedNextStep: body.suggestedNextStep };
+      const doc = { _id: id, ...scrub(body), classification: 'unverified' as const };
       if (existing >= 0) this.urlAgentFindings[existing] = doc;
       else this.urlAgentFindings.push(doc);
       res.status(201);
@@ -274,14 +323,15 @@ export class Service {
     app.get('/api/projects/:id/findings', h(async (req) => {
       const s = this.session(req);
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-      return this.store.col('graph_findings').find({ projectId: s.id, ...(status ? { status } : {}) }).sort({ status: 1, severityRank: -1, lastSeenAt: -1 }).limit(200).toArray();
+      const findings = await this.store.col('graph_findings').find({ projectId: s.id, ...(status ? { status } : {}) }).sort({ status: 1, severityRank: -1, lastSeenAt: -1 }).limit(200).toArray();
+      return findings.map(presentFinding);
     }));
 
     app.get('/api/projects/:id/findings/:fid', h(async (req) => {
       const s = this.session(req);
       const finding = await this.store.col('graph_findings').findOne({ _id: req.params.fid as never, projectId: s.id });
       const records = await this.store.col('verification_records').find({ projectId: s.id, findingId: req.params.fid }).sort({ at: -1 }).limit(50).toArray();
-      return { finding, records };
+      return { finding: finding ? presentFinding(finding) : null, records };
     }));
         const bad = (errors: string[]) => Object.assign(new Error(errors.join('; ')), { status: 400 });
 
@@ -452,68 +502,22 @@ export class Service {
 
     app.post('/api/projects/:id/agent/find-issues', h(async (req, res) => {
       const s = this.session(req);
-      if (!this.store.available) throw Object.assign(new Error('MongoDB is unavailable. Security agent runs require run storage.'), { status: 503 });
-      if (this.findIssuesJobs.has(s.id)) throw Object.assign(new Error('A security agent run is already in progress for this project.'), { status: 409 });
       const { scope, targetUrl } = z.object({
         scope: z.string().trim().min(1, 'Enter a security scope to investigate.').max(2000),
         targetUrl: z.string().trim().max(500).optional(),
       }).parse(req.body ?? {});
 
-      const controller = new AbortController();
-      const startedAt = new Date().toISOString();
-      this.findIssuesLastError.set(s.id, null);
-      this.findIssuesJobs.set(s.id, { abort: controller, scope, startedAt, lastError: null });
-      this.broadcast({ kind: 'agent', projectId: s.id, at: startedAt });
-
-      void runAgentFindIssues({
-        projectId: s.id,
-        port: this.cfg.port,
-        scope,
-        targetUrl: targetUrl || undefined,
-        signal: controller.signal,
-      }).catch(async (err: Error) => {
-        this.findIssuesLastError.set(s.id, err.message);
-        if (this.store.available) {
-          await this.store.col('agent_activity').insertOne({
-            _id: newId('age') as never,
-            projectId: s.id,
-            at: new Date(),
-            type: 'info',
-            severity: 'high',
-            title: `Security agent stopped: ${err.message}`,
-          }).catch(() => {});
-        }
-      }).finally(() => {
-        this.findIssuesJobs.delete(s.id);
-        this.broadcast({ kind: 'agent', projectId: s.id, at: new Date().toISOString() });
-      });
-
+      const run = await this.startFindIssues(scope, s.id, targetUrl || undefined);
       res.status(202);
-      return { status: 'running', scope, startedAt };
+      return run;
     }));
 
-    app.get('/api/projects/:id/agent/find-issues/status', h((req) => {
-      const s = this.session(req);
-      const job = this.findIssuesJobs.get(s.id);
-      return {
-        running: !!job,
-        scope: job?.scope ?? null,
-        startedAt: job?.startedAt ?? null,
-        lastError: this.findIssuesLastError.get(s.id) ?? null,
-      };
-    }));
-
-    app.post('/api/projects/:id/agent/find-issues/cancel', h((req) => {
-      const s = this.session(req);
-      const job = this.findIssuesJobs.get(s.id);
-      if (!job) return { cancelled: false };
-      job.abort.abort();
-      return { cancelled: true };
-    }));
+    app.get('/api/projects/:id/agent/find-issues/status', h((req) => this.findIssuesStatus(this.session(req).id)));
+    app.post('/api/projects/:id/agent/find-issues/cancel', h((req) => this.cancelFindIssues(this.session(req).id)));
 
     app.post('/api/projects/:id/agent/findings', h(async (req, res) => {
       const s = this.session(req);
-      const body = z.object({
+      const body = scrub(z.object({
         title: z.string().trim().min(1).max(300),
         severity: z.enum(['high', 'medium', 'low', 'info']).default('medium'),
         explanation: z.array(z.string().max(1000)).min(1),
@@ -521,8 +525,7 @@ export class Service {
         tool: z.string().max(100).optional(),
         endpoint: z.string().max(300).optional(),
         evidence: z.record(z.unknown()).optional(),
-      }).parse(req.body ?? {});
-      const rank: Record<string, number> = { high: 3, medium: 2, low: 1, info: 0 };
+      }).parse(req.body ?? {}));
       const id = `agf_${sha256(`${s.id}|${body.tool ?? 'agent'}|${body.endpoint ?? ''}|${body.title}`).slice(0, 20)}`;
       const now = new Date();
       await this.store.col('graph_findings').updateOne(
@@ -532,9 +535,9 @@ export class Service {
             projectId: s.id,
             source: 'agent',
             category: body.tool ?? 'agent_probe',
-            classification: 'observed',
+            classification: 'unverified',
             severity: body.severity,
-            severityRank: rank[body.severity] ?? 2,
+            severityRank: SEVERITY_RANK[body.severity],
             title: body.title,
             explanation: body.explanation,
             suggestedNextStep: body.suggestedNextStep ?? 'Review the evidence and remediate the affected endpoint or code.',
@@ -713,13 +716,11 @@ export class Service {
 
   async stop() {
     this.homepageVerification?.abort();
-    this.urlAgentJob?.abort.abort();
-    this.urlAgentJob = null;
     for (const job of this.findIssuesJobs.values()) job.abort.abort();
-    this.findIssuesJobs.clear();
     for (const s of this.sessions.values()) await s.dispose();
     for (const c of this.clients) c.close();
     await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
+    await Promise.all([...this.findIssuesJobs.values()].map((job) => job.done));
     await this.store.close();
   }
 }

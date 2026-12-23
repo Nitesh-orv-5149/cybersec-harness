@@ -33,10 +33,10 @@ export function scrub<T>(value: T): T {
 export class AgentMemory {
   constructor(private readonly store: Store) {}
 
-  async startRun(projectId: string, body: unknown) {
+  async startRun(projectId: string, body: unknown, targetOrigin?: string) {
     const v = validateRunInput({ ...(body as object), projectId });
     if (!v.ok) throw bad(v.errors);
-    const doc = { _id: newId('arun'), ...scrub(v.value), status: 'running', startedAt: new Date(), eventCount: 0, errorCount: 0, toolCallCount: 0 };
+    const doc = { _id: newId('arun'), ...scrub(v.value), ...(targetOrigin ? { targetOrigin } : {}), status: 'running', startedAt: new Date(), eventCount: 0, errorCount: 0, toolCallCount: 0 };
     await this.store.col('agent_runs').insertOne(doc as never);
     return doc;
   }
@@ -68,35 +68,55 @@ export class AgentMemory {
     const inc: Record<string, number> = {};
     if (v.value.status === 'error') inc.errorCount = 1;
     if (v.value.type === 'tool_call') inc.toolCallCount = 1;
-    if (Object.keys(inc).length) await runs.updateOne({ _id: runId as never }, { $inc: inc });
+    const saved = await runs.updateOne({ _id: runId as never, projectId, deletingAt: { $exists: false } }, { $inc: inc });
+    if (!saved.matchedCount) {
+      await this.store.col('agent_events').deleteOne({ _id: doc._id as never, projectId, runId });
+      throw fail(404, 'unknown agent run');
+    }
     return doc;
   }
 
-  async finishRun(projectId: string, runId: string, body: unknown) {
+  async finishRun(projectId: string, runId: string, body: unknown, allowFinished = false) {
     const v = validateFinishInput(body);
     if (!v.ok) throw bad(v.errors);
     const runs = this.store.col('agent_runs');
     const finishedAt = new Date();
     const r = await runs.findOneAndUpdate(
       { _id: runId as never, projectId, status: 'running' },
-      { $set: { ...v.value, finishedAt } },
+      { $set: { ...scrub(v.value), finishedAt } },
       { returnDocument: 'after' },
     );
+    if (!r && allowFinished) return null;
     if (!r) throw fail(409, 'run not found or already finished');
     const durationMs = finishedAt.getTime() - new Date(r.startedAt).getTime();
     await runs.updateOne({ _id: runId as never }, { $set: { durationMs } });
     return { ...r, durationMs };
   }
 
-  async listRuns(projectId: string) {
-    return this.store.col('agent_runs').find({ projectId }).sort({ startedAt: -1 }).limit(50).toArray();
+  async listRuns(projectId: string, pageQuery?: unknown) {
+    const page = pageQuery === undefined ? 0 : Number(pageQuery);
+    if (!Number.isSafeInteger(page) || page < 0 || page > 10_000) throw bad(['invalid run history page']);
+    return this.store.col('agent_runs').find({ projectId }).sort({ startedAt: -1, _id: -1 }).skip(page * 50).limit(50).toArray();
   }
 
   async runTrace(projectId: string, runId: string) {
     const run = await this.store.col('agent_runs').findOne({ _id: runId as never, projectId });
     if (!run) throw fail(404, 'unknown agent run');
-    const events = await this.store.col('agent_events').find({ runId }).sort({ seq: 1 }).limit(1000).toArray();
+    const events = await this.store.col('agent_events').find({ projectId, runId }).sort({ seq: 1 }).limit(1000).toArray();
     return { run, events };
+  }
+
+  async deleteRun(projectId: string, runId: string) {
+    const runs = this.store.col('agent_runs');
+    const key = { _id: runId as never, projectId };
+    const claimed = await runs.updateOne({ ...key, status: { $ne: 'running' } }, { $set: { deletingAt: new Date() } });
+    if (!claimed.matchedCount) {
+      if (await runs.findOne(key)) throw fail(409, 'Stop the run before deleting it.');
+      throw fail(404, 'unknown agent run');
+    }
+    await this.store.col('agent_events').deleteMany({ projectId, runId });
+    await runs.deleteOne(key);
+    return { ok: true };
   }
 
   /** Aggregation: compare two runs (typically a good one and a failed one) step by step. */
@@ -199,8 +219,9 @@ export function registerAgentRoutes(app: Express, h: HandlerWrap, store: Store, 
   const route = (handler: RequestHandler) => handler;
 
   app.post(`${base}/runs`, route(h((req) => mem.startRun(projectOf(req), req.body))));
-  app.get(`${base}/runs`, route(h((req) => mem.listRuns(projectOf(req)))));
+  app.get(`${base}/runs`, route(h((req) => mem.listRuns(projectOf(req), req.query.page))));
   app.get(`${base}/runs/:rid`, route(h((req) => mem.runTrace(projectOf(req), String(req.params.rid)))));
+  app.delete(`${base}/runs/:rid`, route(h((req) => mem.deleteRun(projectOf(req), String(req.params.rid)))));
   app.post(`${base}/runs/:rid/events`, route(h((req) => mem.recordEvent(projectOf(req), String(req.params.rid), req.body))));
   app.post(`${base}/runs/:rid/finish`, route(h((req) => mem.finishRun(projectOf(req), String(req.params.rid), req.body))));
   app.get(`${base}/compare`, route(h((req) => {

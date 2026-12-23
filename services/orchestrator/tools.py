@@ -153,7 +153,7 @@ def secret_scan(endpoint: dict, source_root: str | pathlib.Path | None = None) -
     }
 
 
-def run_dependency_scanners(project_id: str, tools: list[str]) -> list[dict]:
+def run_dependency_scanners(project_id: str, tools: list[str]) -> tuple[dict, list[dict]]:
     """Ask the harness to run the given real scanners against the project's lockfile, then turn each
     advisory observation into a finding record. One scan may return many findings (one per advisory).
     The harness persists the full run in MongoDB; these records are the orchestrator's own memory copy."""
@@ -175,4 +175,4 @@ def run_dependency_scanners(project_id: str, tools: list[str]) -> list[dict]:
                 "runId": run.get("_id"),
             },
         })
-    return findings
+    return run, findings

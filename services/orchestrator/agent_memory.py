@@ -12,8 +12,8 @@ import harness
 VERDICTS = {"clean", "finding"}
 
 
-def _url(project_id: str, path: str) -> str:
-    return f"{harness.HARNESS_HTTP}/api/projects/{project_id}/agent{path}"
+def _url(project_id: str | None, path: str) -> str:
+    return harness._url(project_id, f"/agent{path}")
 
 
 def start_run(project_id: str, goal: str, subject: dict | None = None) -> dict:
@@ -25,7 +25,7 @@ def start_run(project_id: str, goal: str, subject: dict | None = None) -> dict:
     return res.json()
 
 
-def log_step(project_id: str, run_id: str, type: str, status: str = "ok", **kw) -> dict:
+def log_step(project_id: str | None, run_id: str, type: str, status: str = "ok", **kw) -> dict:
     """Append one episodic event to the run. Best-effort: a logging failure must never stop
     an investigation."""
     try:
@@ -39,7 +39,7 @@ def log_step(project_id: str, run_id: str, type: str, status: str = "ok", **kw) 
         return {}
 
 
-def finish_run(project_id: str, run_id: str, status: str, **kw) -> dict:
+def finish_run(project_id: str | None, run_id: str, status: str, **kw) -> dict:
     res = requests.post(_url(project_id, f"/runs/{run_id}/finish"), json={"status": status, **kw}, timeout=10)
     res.raise_for_status()
     return res.json()

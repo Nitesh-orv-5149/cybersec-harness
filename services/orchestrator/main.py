@@ -112,13 +112,16 @@ def investigate(project_id: str, endpoint: dict, available: list[str], run_deps:
         harness.log_event(project_id, "scan", f"Running real scanners: {', '.join(dep_tools)}",
                           endpoint=ep, data={"tools": dep_tools})
         try:
-            findings = tools.run_dependency_scanners(project_id, dep_tools)
+            scan_run, findings = tools.run_dependency_scanners(project_id, dep_tools)
         except Exception as e:  # harness refused, timed out, or Mongo unavailable
             print(f"[deps] scan failed: {e}")
             harness.log_event(project_id, "scan", f"Dependency scan failed: {e}",
                               tool=",".join(dep_tools), data={"status": "failed", "error": str(e)})
             return
-        if not findings:
+        if scan_run["status"] != "completed":
+            _, summary = harness.scan_report(scan_run, len(findings))
+            harness.log_event(project_id, "scan", summary, data={"status": scan_run["status"], "scanRunId": scan_run["_id"]})
+        elif not findings:
             print("[deps] no dependency vulnerabilities reported")
             harness.log_event(project_id, "scan", f"{', '.join(dep_tools)}: no dependency vulnerabilities",
                               data={"status": "clean", "tools": dep_tools})
@@ -147,7 +150,7 @@ def investigate(project_id: str, endpoint: dict, available: list[str], run_deps:
                               data={"status": "findings", "new": new, "total": len(findings), "tools": dep_tools})
 
 
-def find_issues(project_id: str | None, scope: str, target_url: str | None = None) -> int:
+def find_issues(project_id: str | None, scope: str, target_url: str | None = None, run_id: str | None = None) -> int:
     import agent_memory
     import llm
     import tools
@@ -158,7 +161,27 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
     project_root = status_info.get("root")
     endpoints = harness.all_endpoints(project_id) if project_id else []
 
-    run = agent_memory.start_run(project_id, f"Find issues: {scope}") if project_id else None
+    run = {"_id": run_id} if run_id else (
+        agent_memory.start_run(project_id, f"Find issues: {scope}") if project_id else None
+    )
+    outcomes = {"ok": 0, "error": 0, "skipped": 0}
+    missing_events = 0
+
+    def _log_step(type_: str, **kw):
+        nonlocal missing_events
+        if type_ in {"tool_call", "error"}:
+            outcomes[kw.get("status", "ok")] += 1
+        if "outputSummary" in kw:
+            kw["outputSummary"] = kw["outputSummary"][:2000]
+        if run and not agent_memory.log_step(project_id, run["_id"], type_, **kw):
+            missing_events += 1
+
+    def _report_scan(tool: str, scan_run: dict, count: int):
+        status, summary = harness.scan_report(scan_run, count)
+        data = {"status": scan_run["status"], "scanRunId": scan_run["_id"], "count": count}
+        _log_step("tool_call", tool=tool, status=status, input=data, outputSummary=summary)
+        harness.log_event(project_id, "scan", f"{tool}: {summary}", tool=tool, data=data)
+
     harness.log_event(
         project_id,
         "info",
@@ -179,7 +202,7 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
             dep_ready = {s["tool"] for s in harness.ready_scanners(project_id)}
             available.extend(sorted(DEPENDENCY_TOOLS & dep_ready))
         except Exception:
-            pass
+            _log_step("error", status="error", outputSummary="Could not read dependency tool readiness")
 
     scan_kind_map: dict[str, str] = {}  # tool_name -> kind_id
     if project_id:
@@ -206,7 +229,7 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
 
     if project_id and run:
         memories = agent_memory.recall(project_id, "project", project_id)
-        agent_memory.log_step(project_id, run["_id"], "memory_read", outputSummary=f"{len(memories)} memory(ies) recalled")
+        _log_step("memory_read", outputSummary=f"{len(memories)} memory(ies) recalled")
         harness.log_event(
             project_id,
             "memory",
@@ -219,10 +242,12 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
 
     if not endpoints and target_url:
         endpoints = llm.suggest_endpoints_for_scope(scope, target_url)
+        summary = f"The model suggested {len(endpoints)} unverified route(s)."
+        _log_step("observation", outputSummary=summary)
         harness.log_event(
             project_id,
             "info",
-            f"Identified {len(endpoints)} candidate endpoint(s) for scope",
+            summary,
             detail=", ".join(f"{e['method']} {e['path']}" for e in endpoints),
         )
 
@@ -232,8 +257,7 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
         "endpoints": endpoints,
     }
     chosen, reason = llm.plan_scope_investigation(scope, context, available, memories)
-    if project_id and run:
-        agent_memory.log_step(project_id, run["_id"], "decision", outputSummary=f"chose {chosen} ({reason})")
+    _log_step("decision", outputSummary=f"chose {chosen} ({reason})")
     harness.log_event(
         project_id,
         "decision",
@@ -243,10 +267,6 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
     )
 
     total_findings = 0
-
-    def _log_step(type_: str, **kw):
-        if project_id and run:
-            agent_memory.log_step(project_id, run["_id"], type_, **kw)
 
     # 1. AST reachability
     if "ast_reachability" in chosen and project_id:
@@ -317,8 +337,10 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
             for name in probe_tools:
                 res = tools.TOOLS[name](ep, target_url=target_url)
                 if res is None:
+                    _log_step("tool_call", tool=name, status="ok", outputSummary=f"No issue reported for {ep_label}")
                     harness.log_event(project_id, "tool_result", f"{name}: clean on {ep_label}", endpoint=ep_label, tool=name, data={"status": "clean"})
                 elif "error" in res:
+                    _log_step("tool_call", tool=name, status="error", outputSummary=f"{ep_label}: {res['error']}"[:2000])
                     harness.log_event(project_id, "tool_result", f"{name}: error on {ep_label}: {res['error']}", endpoint=ep_label, tool=name, data={"status": "error"})
                 else:
                     total_findings += 1
@@ -340,16 +362,9 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
     if dep_tools and project_id:
         harness.log_event(project_id, "scan", f"Running dependency scanners: {', '.join(dep_tools)}", data={"tools": dep_tools})
         try:
-            dep_findings = tools.run_dependency_scanners(project_id, dep_tools)
+            scan_run, dep_findings = tools.run_dependency_scanners(project_id, dep_tools)
             total_findings += len(dep_findings)
-            _log_step("tool_call", tool=",".join(dep_tools), status="ok", outputSummary=f"{len(dep_findings)} advisory finding(s)")
-            harness.log_event(
-                project_id,
-                "scan",
-                f"Dependency scan finished: {len(dep_findings)} vulnerability(ies) found",
-                severity="high" if dep_findings else "info",
-                data={"status": "findings" if dep_findings else "clean", "total": len(dep_findings), "tools": dep_tools},
-            )
+            _report_scan(",".join(dep_tools), scan_run, len(dep_findings))
         except Exception as e:
             _log_step("tool_call", tool=",".join(dep_tools), status="error", outputSummary=str(e))
             harness.log_event(project_id, "scan", f"Dependency scan failed: {e}", data={"status": "failed", "error": str(e)})
@@ -363,15 +378,7 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
             result = harness.run_scan_kind(project_id, kind_id, confirm_active=(kind_id == "api"))
             obs = result.get("observations") or []
             total_findings += len(obs)
-            _log_step("tool_call", tool=tool_name, status="ok", outputSummary=f"{len(obs)} observation(s)")
-            harness.log_event(
-                project_id,
-                "scan",
-                f"{tool_name}: {len(obs)} observation(s) recorded",
-                tool=tool_name,
-                severity="medium" if obs else "info",
-                data={"status": "findings" if obs else "clean", "count": len(obs)},
-            )
+            _report_scan(tool_name, result["run"], len(obs))
         except Exception as e:
             _log_step("tool_call", tool=tool_name, status="error", outputSummary=str(e))
             harness.log_event(project_id, "scan", f"{tool_name} failed: {e}", tool=tool_name, data={"status": "failed", "error": str(e)})
@@ -383,21 +390,21 @@ def find_issues(project_id: str | None, scope: str, target_url: str | None = Non
             result = harness.run_web_scan(project_id, mode="url", url=target_url, profile="quick")
             obs = result.get("observations") or []
             total_findings += len(obs)
-            _log_step("tool_call", tool="nuclei", status="ok", outputSummary=f"{len(obs)} observation(s)")
-            harness.log_event(
-                project_id,
-                "scan",
-                f"nuclei: {len(obs)} web finding(s) recorded",
-                tool="nuclei",
-                severity="high" if obs else "info",
-                data={"status": "findings" if obs else "clean", "count": len(obs)},
-            )
+            _report_scan("nuclei", result["run"], len(obs))
         except Exception as e:
             _log_step("tool_call", tool="nuclei", status="error", outputSummary=str(e))
             harness.log_event(project_id, "scan", f"nuclei failed: {e}", tool="nuclei", data={"status": "failed", "error": str(e)})
 
-    summary = f"Completed investigation for '{scope}' using {len(chosen)} tool(s); {total_findings} finding(s) observed."
-    if project_id and run:
+    summary = (
+        f"Investigation ended. {len(chosen)} tool(s) selected. "
+        f"{outcomes['ok']} successful, {outcomes['error']} failed or incomplete, "
+        f"{outcomes['skipped']} skipped outcome(s). {total_findings} finding(s) reported."
+    )
+    if missing_events:
+        summary += f" {missing_events} trace event(s) could not be saved."
+    if run_id:
+        _log_step("observation", outputSummary=summary)
+    elif run:
         agent_memory.finish_run(project_id, run["_id"], "completed", summary=summary)
     harness.log_event(project_id, "info", summary, data={"scope": scope, "tools": chosen, "findings": total_findings})
     return 0
@@ -413,6 +420,7 @@ def main(argv=None):
     parser.add_argument("--service-port", type=int, help="Local harness port")
     parser.add_argument("--scope", help="Security scope description for --find-issues")
     parser.add_argument("--target-url", help="Optional local target URL for --find-issues")
+    parser.add_argument("--run-id", help="Run already saved by the dashboard backend")
     args = parser.parse_args(argv)
     if not (args.verify_browser or args.inspect_api_changes or args.find_issues):
         if args.project is not None or args.service_port is not None:
@@ -429,7 +437,7 @@ def main(argv=None):
         if not args.scope or not args.scope.strip():
             parser.error("--scope is required with --find-issues")
         project_id = harness.project_id(args.project) if args.project else None
-        return find_issues(project_id, args.scope.strip(), args.target_url)
+        return find_issues(project_id, args.scope.strip(), args.target_url, args.run_id)
     if args.verify_browser:
         import browser_verify
 

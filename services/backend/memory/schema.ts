@@ -199,6 +199,7 @@ const RUN_SCHEMA = {
     _id: { bsonType: 'string' }, projectId: { bsonType: 'string', minLength: 1 }, goal: { bsonType: 'string', minLength: 1 },
     kind: { enum: [...RUN_KINDS] }, status: { enum: [...RUN_STATUSES] }, model: { bsonType: 'string', minLength: 1 },
     startedAt: { bsonType: 'date' }, eventCount: { bsonType: 'number', minimum: 0 },
+    targetOrigin: { bsonType: 'string' }, deletingAt: { bsonType: 'date' },
   },
 };
 
