@@ -12,6 +12,16 @@ interface Project {
   store: { available: boolean };
 }
 
+interface TargetProject {
+  id: string;
+  name: string;
+  origin: string;
+  sessionCount: number;
+  findingCount: number;
+}
+
+const severityOrder = ['critical', 'high', 'medium', 'low', 'info'];
+
 interface Activity {
   _id: string;
   type: string;
@@ -41,6 +51,10 @@ interface Finding {
   suggestedNextStep?: string;
   severity: string;
   classification?: string;
+  category?: string;
+  tool?: string;
+  endpoint?: string;
+  evidence?: Record<string, unknown>;
 }
 
 interface AgentStatus {
@@ -103,13 +117,13 @@ function usePoll<T>(url: string | null, revision = 0) {
   return result?.url === url ? result : undefined;
 }
 
-function RunHistory({ agentBase, activeId, initialRunId }: { agentBase: string; activeId?: string | null; initialRunId?: string }) {
+function RunHistory({ agentBase, activeId, initialRunId, filter }: { filter: string; agentBase: string; activeId?: string | null; initialRunId?: string }) {
   const [selectedId, setSelectedId] = useState(initialRunId);
   const [page, setPage] = useState(0);
   const [revision, setRevision] = useState(0);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
-  const history = usePoll<SavedRun[]>(`${agentBase}/runs?page=${page}`, revision);
+  const history = usePoll<SavedRun[]>(`${agentBase}/runs?page=${page}${filter}`, revision);
   const traceUrl = selectedId ? `${agentBase}/runs/${encodeURIComponent(selectedId)}` : null;
   const trace = usePoll<RunTrace>(traceUrl);
   const detail = trace?.data;
@@ -196,14 +210,17 @@ export function AgentWorkspace() {
     return () => observer.disconnect();
   }, []);
 
-  const [findingsOpen, setFindingsOpen] = useState(true);
+  const [findingsOpen, setFindingsOpen] = useState(() => window.matchMedia('(min-width: 800px)').matches);
   const [localUrl, setLocalUrl] = useState('');
-  const [localName, setLocalName] = useState('');
+  const [connected, setConnected] = useState<TargetProject>();
   const [localError, setLocalError] = useState('');
   const [connecting, setConnecting] = useState(false);
   const [projectId, setProjectId] = useState(() => new URLSearchParams(location.search).get('project'));
   const [historyOpen, setHistoryOpen] = useState(false);
   const [lastRun, setLastRun] = useState<{ base: string; id: string }>();
+  const [selectedSession, setSelectedSession] = useState<{ url: string; id: string }>();
+  const [sessionRevision, setSessionRevision] = useState(0);
+  const [deletingSession, setDeletingSession] = useState(false);
   const [scope, setScope] = useState('');
   const [pending, setPending] = useState<'approve' | 'run' | 'cancel' | null>(null);
   const [actionError, setActionError] = useState('');
@@ -211,17 +228,28 @@ export function AgentWorkspace() {
   const health = usePoll<{ mongo: { available: boolean } }>('/api/health');
   const projects = usePoll<Project[]>('/api/projects');
 
-  const project = projects?.data?.find(({ id }) => id === (projectId ?? projects.data?.[0]?.id));
+  const savedTargets = usePoll<TargetProject[]>('/api/agent/projects', sessionRevision);
+  const targets = savedTargets?.data?.map((item) => ({ ...item, id: item.origin })) ?? [];
+  const targetProjects = connected && !targets.some((item) => item.id === connected.id) ? [connected, ...targets] : targets;
+  const activeProjectId = projectId ?? targetProjects[0]?.id ?? projects?.data?.[0]?.id;
+  const project = projects?.data?.find(({ id }) => id === activeProjectId);
+  const target = targetProjects.find(({ id }) => id === activeProjectId);
   const path = project ? `/api/projects/${encodeURIComponent(project.id)}` : null;
   const agentBase = path ? `${path}/agent` : '/api/agent';
+  const targetQuery = target ? new URLSearchParams({ targetUrl: target.origin }).toString() : '';
+  const sessionBase = project || targetQuery ? `${agentBase}/sessions` : null;
+  const sessionQuery = targetQuery ? `?${targetQuery}` : '';
+  const sessionUrl = sessionBase ? sessionBase + sessionQuery : null;
+  const sessionId = selectedSession?.url === sessionUrl ? selectedSession.id : undefined;
+  const savedSessions = usePoll<{ _id: string; title: string; running: boolean; runCount: number; updatedAt: string }[]>(sessionUrl, sessionRevision);
   const agentStatus = usePoll<AgentStatus>(`${agentBase}/find-issues/status`);
   const activity = usePoll<Activity[]>(`${agentBase}/events?limit=50`);
-  const findings = usePoll<Finding[]>(path ? `${path}/findings?status=open` : (localName ? '/api/agent/findings' : null));
+  const findings = usePoll<Finding[]>(path ? `${path}/findings?status=open` : (targetQuery ? `/api/agent/findings?${targetQuery}${sessionId ? '&sessionId=' + encodeURIComponent(sessionId) : ''}` : null));
 
   const config = project?.config;
   const isRunning = !!agentStatus?.data?.running || pending === 'run';
   const storeAvailable = project ? project.store.available : health?.data?.mongo.available;
-  const canRun = (project || localName) && storeAvailable && scope.trim().length > 0 && !isRunning && !connecting;
+  const canRun = (project || target) && storeAvailable && scope.trim().length > 0 && !isRunning && !connecting && !deletingSession;
 
   async function approveCommands() {
     if (!path || !config?.runHash || pending) return;
@@ -246,20 +274,37 @@ export function AgentWorkspace() {
     setPending('run');
     setActionError('');
     try {
-      const run = await request<{ runId: string }>(`${agentBase}/find-issues`, {
+      const run = await request<{ runId: string; sessionId: string }>(`${agentBase}/find-issues`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           scope: scope.trim(),
-          ...(localName && localUrl ? { targetUrl: localUrl.trim() } : {}),
+          sessionId,
+          ...(target ? { targetUrl: target.origin } : {}),
         }),
       });
-      setLastRun({ base: agentBase, id: run.runId });
+      if (sessionUrl) setSelectedSession({ url: sessionUrl, id: run.sessionId });
+      setSessionRevision((revision) => revision + 1);
+      setLastRun({ base: sessionUrl ?? agentBase, id: run.runId });
       setHistoryOpen(false);
     } catch (error) {
       setActionError((error as Error).message);
     } finally {
       setPending(null);
+    }
+  }
+
+  async function deleteSession(id: string) {
+    if (!sessionBase || !window.confirm('Delete this session and its saved runs and traces?')) return;
+    setDeletingSession(true);
+    setActionError('');
+    try {
+      await request(`${sessionBase}/${encodeURIComponent(id)}${sessionQuery}`, { method: 'DELETE' });
+      setSessionRevision((revision) => revision + 1);
+    } catch (error) {
+      setActionError((error as Error).message);
+    } finally {
+      setDeletingSession(false);
     }
   }
 
@@ -279,14 +324,17 @@ export function AgentWorkspace() {
     event.preventDefault();
     setConnecting(true);
     setLocalError('');
-    setLocalName('');
     try {
-      const app = await request<{ name: string }>('/api/local-target', {
+      const app = await request<{ name: string; origin: string; warning?: string }>('/api/local-target', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ url: localUrl }),
       });
-      setLocalName(app.name);
+      const id = app.origin;
+      setConnected({ ...app, id, sessionCount: 0, findingCount: 0 });
+      selectProject(id);
+      setSessionRevision((revision) => revision + 1);
+      setLocalError(app.warning ?? '');
     } catch (error) {
       setLocalError((error as Error).message);
     } finally {
@@ -298,25 +346,89 @@ export function AgentWorkspace() {
     || (storeAvailable === false ? 'MongoDB is unavailable. Connect it to start a saved run.' : '');
   const activeRunId = agentStatus?.data?.runId;
 
+  function selectProject(id: string) {
+    setProjectId(id);
+    setSelectedSession(undefined);
+    setScope('');
+    setLastRun(undefined);
+    setActionError('');
+    setHistoryOpen(false);
+  }
+
+  const projectRows = [
+    ...(projects?.data ?? []).map((item) => ({ ...item, kind: 'Source folder', detail: item.root, counts: '' })),
+    ...targetProjects.map((item) => ({
+      ...item, kind: 'Local target', detail: item.origin.replace(/^http:\/\//, ''),
+      name: item.name === 'Standalone local app' || item.name === item.origin ? item.origin.replace(/^http:\/\//, '') : item.name,
+      counts: `${item.sessionCount} sessions / ${item.findingCount} findings`,
+    })),
+  ];
+
   return (
     <>
-      <main className="workspace">
-        <div className="workspace-heading">
-          <h1>Agent workspace</h1>
+      <nav className="project-rail" aria-label="Projects and sessions">
+        <h2>Projects &amp; Sessions</h2>
           <form className="connection" onSubmit={connect}>
-            <label htmlFor="local-url">App connection</label>
+            <label htmlFor="local-url">Connect a local app</label>
             <div className="connection-row">
               <input id="local-url" className="connection-slot" type="url" placeholder="http://localhost:3000"
                 value={localUrl} required disabled={connecting || isRunning} onChange={(event) => {
                   setLocalUrl(event.target.value);
-                  setLocalName('');
                   setLocalError('');
                 }} />
               <button className="connection-slot" type="submit" disabled={connecting || isRunning}>{connecting ? 'Connecting…' : 'Connect'}</button>
             </div>
-            {localName && <p className="connection-status" role="status">{health?.error ? 'Last connected' : 'Connected'} · <strong>{localName}</strong></p>}
             {localError && <p className="action-error" role="alert">{localError}</p>}
           </form>
+        {savedTargets?.error && <p className="action-error" role="status">{savedTargets.error}</p>}
+        <h3>Projects</h3>
+        {projectRows.map((item) => (
+          <section key={item.id}>
+            <button className="project-entry" type="button" aria-pressed={item.id === activeProjectId}
+              disabled={isRunning || connecting || deletingSession} onClick={() => selectProject(item.id)}>
+              <strong>{item.name}</strong>
+              <span>{item.kind} / {item.detail}</span>
+              {item.counts && <span>{item.counts}</span>}
+            </button>
+            {item.id === activeProjectId && sessionUrl && (
+              <div className="project-sessions">
+                <div className="session-heading">
+                  <h3>Sessions</h3>
+                  <button className="history-action new-session" type="button" disabled={isRunning || deletingSession}
+                    onClick={() => selectProject(item.id)}>+ New session</button>
+                </div>
+                <button className="history-action" type="button" onClick={() => {
+                  setSelectedSession(undefined);
+                  setLastRun(undefined);
+                  setHistoryOpen(true);
+                }} disabled={pending === 'run' || deletingSession}>All run history</button>
+                {savedSessions?.data?.map((session) => (
+                  <div className="session-entry" key={session._id}>
+                    <button className="project-entry" type="button" aria-pressed={sessionId === session._id}
+                      disabled={pending === 'run' || deletingSession} onClick={() => {
+                        setSelectedSession({ url: sessionUrl, id: session._id });
+                        setLastRun(undefined);
+                        setHistoryOpen(true);
+                      }}>
+                      <strong>{session.title}</strong>
+                      <span>{session.runCount} runs / {new Date(session.updatedAt).toLocaleString()}</span>
+                    </button>
+                    {!session.running && sessionId !== session._id && (
+                      <button className="history-action" type="button" aria-label={`Delete session ${session.title}`}
+                        disabled={isRunning || deletingSession} onClick={() => void deleteSession(session._id)}>Delete</button>
+                    )}
+                  </div>
+                ))}
+                {savedSessions?.error && <p className="action-error" role="status">{savedSessions.error}</p>}
+              </div>
+            )}
+          </section>
+        ))}
+      </nav>
+      <main className="workspace">
+        <div className="workspace-heading">
+          <h1>{project?.name ?? projectRows.find((item) => item.id === activeProjectId)?.name ?? 'Agent workspace'}</h1>
+
         </div>
 
         <div className="run-layout">
@@ -329,8 +441,9 @@ export function AgentWorkspace() {
             </div>
             <div className="activity-scroll" tabIndex={0} role="region" aria-labelledby="activity-title">
             {historyOpen ? (
-              <RunHistory key={agentBase} agentBase={agentBase} activeId={activeRunId}
-                initialRunId={activeRunId ?? (lastRun?.base === agentBase ? lastRun.id : undefined)} />
+              <RunHistory key={JSON.stringify([agentBase, sessionUrl, sessionId])} agentBase={agentBase} activeId={activeRunId}
+                filter={(targetQuery ? '&' + targetQuery : '') + (sessionId ? '&sessionId=' + encodeURIComponent(sessionId) : '')}
+                initialRunId={lastRun?.base === (sessionUrl ?? agentBase) ? lastRun?.id : undefined} />
             ) : <>
             {isRunning && <p className="findings-pending current-step" role="status">CyberSec agent is investigating…</p>}
             {activity?.data?.length ? (
@@ -404,16 +517,6 @@ export function AgentWorkspace() {
             {findingsOpen ? <path d="m6 6 12 12M18 6 6 18" /> : <><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M14 4v16m3-11h1m-1 4h1" /></>}
           </svg>
         </button>
-        <label className="connection project-selection">
-          <span>Project</span>
-          <select className="connection-slot" value={project?.id ?? ''} disabled={isRunning || !!projects?.error}
-            onChange={(event) => { setProjectId(event.target.value); setActionError(''); }}>
-            <option value="">{projects?.error ? 'Backend offline' : 'Standalone local app'}</option>
-            {projects?.data?.map(({ id, name, root }) => (
-              <option key={id} value={id} title={root}>{name}</option>
-            ))}
-          </select>
-        </label>
       <aside id="findings-sidebar" className="findings-sidebar"
         aria-labelledby="findings-title" inert={!findingsOpen}>
         <div className="panel-heading">
@@ -422,19 +525,24 @@ export function AgentWorkspace() {
         <div className="findings-scroll">
         {findings?.data?.length ? (
           <ul className="findings-list">
-            {findings.data.map((finding) => (
+            {[...findings.data].sort((a, b) => severityOrder.indexOf(a.severity) - severityOrder.indexOf(b.severity)).map((finding) => (
               <li key={finding._id} className="finding">
                 <div>
                   <h3>{finding.title}</h3>
                   {finding.classification === 'unverified' && <p>Unverified · Review required</p>}
-                  {finding.explanation?.[0] && <p>{finding.explanation[0]}</p>}
+                  {(finding.tool || finding.category) && <p>{finding.tool ?? finding.category}</p>}
+                  {finding.endpoint && <p><code>{finding.endpoint}</code></p>}
+                  {finding.explanation?.map((line, index) => <p key={index}>{line}</p>)}
+                  {finding.evidence && Object.keys(finding.evidence).length > 0 && (
+                    <details><summary>Evidence summary</summary><pre>{JSON.stringify(finding.evidence, null, 2)}</pre></details>
+                  )}
                   {finding.suggestedNextStep && <p>{finding.suggestedNextStep}</p>}
                 </div>
                 <span className={`severity severity-${finding.severity}`}>{finding.severity}</span>
               </li>
             ))}
           </ul>
-        ) : <p className="findings-pending">{findings?.error ?? (project ? (findings ? 'No open findings.' : 'Loading findings…') : 'Select a project to view its findings.')}</p>}
+        ) : <p className="findings-pending">{findings?.error ?? ((project || target) ? (findings ? 'No saved findings for this selection.' : 'Loading findings…') : 'Select a project to view its findings.')}</p>}
         </div>
       </aside>
       </div>

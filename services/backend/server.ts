@@ -15,12 +15,56 @@ import { graphFindings, SEVERITY_RANK } from './findings.js';
 import { browserAvailable } from './tools/browser/playwright/scenario.js';
 import { newId } from './util.js';
 import { log } from './log.js';
-import { AgentMemory, registerAgentRoutes, scrub } from './memory/service.js';
+import { AgentMemory, registerAgentRoutes, registerSessionRoutes, scrub } from './memory/service.js';
 import { registerBrowserAgentRoutes } from './tools/browser/playwright/routes.js';
 import { runHomepageVerification } from './browser-verification.js';
 import { runAgentFindIssues } from './agent-runner.js';
 
 const LOCAL_TARGET_HISTORY = 'local-target';
+
+function localTargetOrigin(value: unknown) {
+  const url = typeof value === 'string' && /^http:\/\/(?:localhost|127\.0\.0\.1):[0-9]{1,5}(\/.*)?$/i.test(value)
+    ? URL.parse(value) : null;
+  if (!url || url.port === '0') {
+    throw Object.assign(new Error('Target URL must be a local app URL such as http://localhost:3000.'), { status: 400 });
+  }
+  return url.origin;
+}
+
+async function fetchTargetTitle(origin: string) {
+  const url = new URL(localTargetOrigin(origin));
+  url.hostname = '127.0.0.1';
+  const page = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(4000) }).catch(() => {
+    throw Object.assign(new Error('Could not reach the local app. Check that it is running.'), { status: 502 });
+  });
+  const reader = page.body?.getReader();
+  try {
+    if (page.status >= 300 && page.status < 400) {
+      throw Object.assign(new Error('The app redirected its homepage.'), { status: 502 });
+    }
+    if (!page.ok) throw Object.assign(new Error(`The app returned HTTP ${page.status}.`), { status: 502 });
+
+    let name: string | undefined;
+    if (reader && page.headers.get('content-type')?.includes('text/html')) {
+      const decoder = new TextDecoder();
+      let html = '';
+      let remaining = 16384;
+      while (remaining > 0) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        html += decoder.decode(value.subarray(0, remaining), { stream: true });
+        remaining -= value.length;
+        name = /<title\b[^>]*>([^<]*)<\/title\s*>/i.exec(html)?.[1]?.trim().slice(0, 160);
+        if (name || /<\/head\s*>/i.test(html)) break;
+      }
+    }
+    return name || undefined;
+  } finally {
+    void reader?.cancel().catch(() => {});
+  }
+}
+
+const targetProjectId = (origin: string) => `target_${sha256(origin).slice(0, 24)}`;
 
 function presentFinding<T extends Record<string, unknown>>(finding: T) {
   return finding.source === 'agent' ? { ...finding, classification: 'unverified' } : finding;
@@ -75,7 +119,34 @@ export class Service {
     return s;
   }
 
-  private async startFindIssues(scope: string, projectId?: string, targetUrl?: string) {
+  private async saveTargetProject(origin: string, name?: string | null) {
+    const projectId = targetProjectId(origin);
+    const projects = this.store.col('projects');
+    const key = { _id: projectId as never };
+    const existing = await projects.findOne(key);
+    const placeholder = existing?.name == null || existing.name === origin || existing.name === 'Standalone local app';
+    if (name === undefined && placeholder && Number(new URL(origin).port || 80) !== this.cfg.port) {
+      name = await fetchTargetTitle(origin).catch(() => undefined);
+    }
+    await projects.updateOne(
+      key,
+      { $setOnInsert: { root: origin, origin, name: name || origin, kind: 'target', createdAt: new Date() }, $set: { updatedAt: new Date() } },
+      { upsert: true },
+    );
+    if (name && existing && placeholder) {
+      await projects.updateOne({ ...key, name: existing.name ?? null }, { $set: { name } });
+    }
+    return projectId;
+  }
+
+  private async standaloneRunProject(runId: string) {
+    const run = await this.store.col('agent_runs').findOne({ _id: runId as never });
+    const projectId = run?.projectId;
+    if (projectId === LOCAL_TARGET_HISTORY || (typeof projectId === 'string' && /^target_[a-f0-9]{24}$/.test(projectId))) return projectId;
+    throw Object.assign(new Error('unknown agent run'), { status: 404 });
+  }
+
+  private async startFindIssues(scope: string, projectId?: string, targetUrl?: string, sessionId?: string) {
     if (!this.store.available) throw Object.assign(new Error('MongoDB is unavailable. Agent runs require run storage.'), { status: 503 });
     const key = projectId ?? LOCAL_TARGET_HISTORY;
     if (this.findIssuesJobs.has(key)) throw Object.assign(new Error('An agent run is already in progress.'), { status: 409 });
@@ -85,7 +156,8 @@ export class Service {
     const memory = new AgentMemory(this.store);
     try {
       const targetOrigin = targetUrl ? URL.parse(targetUrl)?.origin : undefined;
-      const run = await memory.startRun(key, { goal: `Find issues: ${scope}`.slice(0, 1000) }, targetOrigin);
+      const savedProjectId = projectId ?? await this.saveTargetProject(localTargetOrigin(targetUrl));
+      const run = await memory.startSessionRun(savedProjectId, scope.slice(0, 1000), targetOrigin, sessionId);
       job.runId = run._id;
       job.startedAt = run.startedAt.toISOString();
       this.findIssuesLastError.delete(key);
@@ -95,19 +167,19 @@ export class Service {
       }
       this.broadcast({ kind: 'agent', projectId, at: job.startedAt });
 
-      job.done = this.finishFindIssues(memory, run._id, key, job, projectId, targetUrl);
-      return { status: 'running', scope, targetUrl, startedAt: job.startedAt, runId: run._id };
+      job.done = this.finishFindIssues(memory, run._id, savedProjectId, run.sessionId, key, job, projectId, targetUrl);
+      return { status: 'running', scope, targetUrl, startedAt: job.startedAt, projectId: savedProjectId, sessionId: run.sessionId, runId: run._id };
     } catch (error) {
       this.findIssuesJobs.delete(key);
       throw error;
     }
   }
 
-  private async finishFindIssues(memory: AgentMemory, runId: string, key: string, job: FindIssuesJob, projectId?: string, targetUrl?: string) {
+  private async finishFindIssues(memory: AgentMemory, runId: string, savedProjectId: string, sessionId: string | undefined, key: string, job: FindIssuesJob, projectId?: string, targetUrl?: string) {
     let finish: { status: 'completed' | 'failed' | 'cancelled'; error?: string } = { status: 'completed' };
     try {
       job.abort.signal.throwIfAborted();
-      await runAgentFindIssues({ projectId, runId, port: this.cfg.port, scope: job.scope, targetUrl, signal: job.abort.signal });
+      await runAgentFindIssues({ projectId, sessionId, runId, port: this.cfg.port, scope: job.scope, targetUrl, signal: job.abort.signal });
     } catch (error) {
       finish = job.abort.signal.aborted
         ? { status: 'cancelled' }
@@ -115,7 +187,7 @@ export class Service {
       if (finish.error) this.findIssuesLastError.set(key, finish.error);
     } finally {
       try {
-        await memory.finishRun(key, runId, finish, true);
+        await memory.finishRun(savedProjectId, runId, finish, true);
       } catch (error) {
         log.error(`Could not save terminal status for agent run ${runId}: ${scrub((error as Error).message)}`);
         this.findIssuesLastError.set(key, 'Could not save the final run status to MongoDB.');
@@ -123,6 +195,80 @@ export class Service {
       this.findIssuesJobs.delete(key);
       this.broadcast({ kind: 'agent', projectId, at: new Date().toISOString() });
     }
+  }
+
+  private async resolveStandaloneRun(runId?: string, targetUrl?: string) {
+    if (runId) {
+      const run = await this.store.col('agent_runs').findOne({ _id: runId as never });
+      if (run && (run.projectId === LOCAL_TARGET_HISTORY || (typeof run.projectId === 'string' && /^target_[a-f0-9]{24}$/.test(run.projectId)))) {
+        return { projectId: String(run.projectId), sessionId: typeof run.sessionId === 'string' ? run.sessionId : undefined, runId };
+      }
+    }
+    if (targetUrl) {
+      const origin = localTargetOrigin(targetUrl);
+      return { projectId: await this.saveTargetProject(origin), sessionId: undefined, runId };
+    }
+    return null;
+  }
+
+  private async persistAgentFinding(projectId: string, body: {
+    title: string;
+    severity: 'high' | 'medium' | 'low' | 'info';
+    explanation: string[];
+    suggestedNextStep?: string;
+    tool?: string;
+    endpoint?: string;
+    evidence?: Record<string, unknown>;
+    runId?: string;
+    sessionId?: string;
+  }) {
+    const id = `agf_${sha256(`${projectId}|${body.tool ?? 'agent'}|${body.endpoint ?? ''}|${body.title}`).slice(0, 20)}`;
+    const now = new Date();
+    const cleaned = scrub(body);
+    let observationId: string | undefined;
+    if (cleaned.runId || (cleaned.evidence && Object.keys(cleaned.evidence).length > 0)) {
+      observationId = newId('obs');
+      await this.store.col('security_observations').insertOne({
+        _id: observationId as never,
+        projectId,
+        findingId: id,
+        ...(cleaned.sessionId ? { sessionId: cleaned.sessionId } : {}),
+        ...(cleaned.runId ? { runId: cleaned.runId } : {}),
+        source: 'agent',
+        tool: cleaned.tool ?? 'agent_probe',
+        ...(cleaned.endpoint ? { endpoint: cleaned.endpoint } : {}),
+        severity: cleaned.severity,
+        title: cleaned.title,
+        evidence: cleaned.evidence ?? {},
+        observedAt: now,
+      } as never);
+    }
+    await this.store.col('graph_findings').updateOne(
+      { _id: id as never },
+      {
+        $set: {
+          projectId,
+          source: 'agent',
+          category: cleaned.tool ?? 'agent_probe',
+          classification: 'unverified',
+          severity: cleaned.severity,
+          severityRank: SEVERITY_RANK[cleaned.severity],
+          title: cleaned.title,
+          explanation: cleaned.explanation,
+          suggestedNextStep: cleaned.suggestedNextStep ?? 'Review the evidence and remediate the affected endpoint or code.',
+          ...(cleaned.endpoint ? { endpoint: cleaned.endpoint } : {}),
+          ...(cleaned.runId ? { lastRunId: cleaned.runId } : {}),
+          ...(cleaned.sessionId ? { sessionId: cleaned.sessionId } : {}),
+          ...(observationId ? { observationId } : {}),
+          evidence: cleaned.evidence ?? {},
+          status: 'open',
+          lastSeenAt: now,
+        },
+        $setOnInsert: { firstSeenAt: now, nodes: [], edges: [], paths: [], locations: [], confidence: 'medium', limitations: [] },
+      },
+      { upsert: true },
+    );
+    return { id, observationId };
   }
 
   private findIssuesStatus(key: string) {
@@ -169,19 +315,44 @@ export class Service {
 
     // ---- Standalone target-URL agent runs (when no local project folder is registered) ----
     const localMemory = new AgentMemory(this.store);
-    app.get('/api/agent/runs', h((req) => localMemory.listRuns(LOCAL_TARGET_HISTORY, req.query.page)));
-    app.get('/api/agent/runs/:rid', h((req) => localMemory.runTrace(LOCAL_TARGET_HISTORY, String(req.params.rid))));
-    app.delete('/api/agent/runs/:rid', h((req) => localMemory.deleteRun(LOCAL_TARGET_HISTORY, String(req.params.rid))));
-    app.post('/api/agent/runs/:rid/events', h((req) => localMemory.recordEvent(LOCAL_TARGET_HISTORY, String(req.params.rid), req.body)));
+    const localOrigin = (req: Request) => localTargetOrigin(req.query.targetUrl);
+    app.get('/api/agent/projects', h(async () => {
+      if (!this.store.available) return [];
+      const projects = await this.store.col('projects').find({ kind: 'target' }).sort({ updatedAt: -1 }).toArray();
+      return Promise.all(projects.map(async (project) => {
+        const filter = { projectId: String(project._id) };
+        const sessions = this.store.col('agent_sessions');
+        const runs = this.store.col('agent_runs');
+        const findings = this.store.col('graph_findings');
+        const [sessionCount, runCount, findingCount, session, run, finding] = await Promise.all([
+          sessions.countDocuments(filter), runs.countDocuments(filter), findings.countDocuments(filter),
+          sessions.findOne(filter, { sort: { createdAt: -1 } }),
+          runs.findOne(filter, { sort: { startedAt: -1 } }),
+          findings.findOne(filter, { sort: { lastSeenAt: -1 } }),
+        ]);
+        const dates = [project.updatedAt, session?.createdAt, run?.startedAt, finding?.lastSeenAt];
+        const lastActivityAt = Math.max(...dates.map((date) => new Date(String(date)).getTime()).filter(Number.isFinite));
+        return { id: filter.projectId, origin: project.origin ?? project.root, name: project.name,
+          sessionCount, runCount, findingCount, lastActivityAt: Number.isFinite(lastActivityAt) ? new Date(lastActivityAt) : null };
+      }));
+    }));
+    registerSessionRoutes(app, h, localMemory, '/api/agent', (req, create) =>
+      create ? this.saveTargetProject(localOrigin(req)) : targetProjectId(localOrigin(req)), localOrigin);
+    app.get('/api/agent/runs', h((req) => localMemory.listRuns(
+      req.query.targetUrl === undefined ? LOCAL_TARGET_HISTORY : targetProjectId(localOrigin(req)),
+      req.query.page, req.query.sessionId,
+    )));
+    app.get('/api/agent/runs/:rid', h(async (req) => localMemory.runTrace(await this.standaloneRunProject(String(req.params.rid)), String(req.params.rid))));
+    app.delete('/api/agent/runs/:rid', h(async (req) => localMemory.deleteRun(await this.standaloneRunProject(String(req.params.rid)), String(req.params.rid))));
+    app.post('/api/agent/runs/:rid/events', h(async (req) => localMemory.recordEvent(await this.standaloneRunProject(String(req.params.rid)), String(req.params.rid), req.body)));
     app.post('/api/agent/find-issues', h(async (req, res) => {
-      const { scope, targetUrl } = z.object({
+      const { scope, targetUrl, sessionId } = z.object({
+        sessionId: z.string().trim().min(1).max(200).optional(),
         scope: z.string().trim().min(1, 'Enter a security scope to investigate.').max(2000),
         targetUrl: z.string().trim().min(1).max(500),
       }).parse(req.body ?? {});
-      if (!/^http:\/\/(?:localhost|127\.0\.0\.1):([0-9]{1,5})(\/.*)?$/i.test(targetUrl)) {
-        throw Object.assign(new Error('Target URL must be a local app URL such as http://localhost:3000.'), { status: 400 });
-      }
-      const run = await this.startFindIssues(scope, undefined, targetUrl);
+      localTargetOrigin(targetUrl);
+      const run = await this.startFindIssues(scope, undefined, targetUrl, sessionId);
       res.status(202);
       return run;
     }));
@@ -189,7 +360,7 @@ export class Service {
     app.get('/api/agent/find-issues/status', h(() => this.findIssuesStatus(LOCAL_TARGET_HISTORY)));
     app.post('/api/agent/find-issues/cancel', h(() => this.cancelFindIssues(LOCAL_TARGET_HISTORY)));
 
-    app.post('/api/agent/events', h((req, res) => {
+    app.post('/api/agent/events', h(async (req, res) => {
       const body = z.object({
         type: z.enum(['change', 'decision', 'tool_result', 'scan', 'info', 'memory']),
         endpoint: z.string().nullish(),
@@ -197,20 +368,60 @@ export class Service {
         severity: z.enum(['high', 'medium', 'low', 'info', 'unknown']).nullish(),
         title: z.string().max(500),
         detail: z.string().max(4000).nullish(),
+        data: z.record(z.unknown()).nullish(),
+        runId: z.string().max(200).nullish(),
+        sessionId: z.string().max(200).nullish(),
+        targetUrl: z.string().max(500).nullish(),
       }).parse(req.body ?? {});
-      const doc = { _id: newId('age'), at: new Date().toISOString(), ...body };
+      const id = newId('age');
+      const now = new Date();
+      const cleaned = scrub(body);
+      const doc = { _id: id, at: now.toISOString(), ...cleaned };
       this.urlAgentEvents.push(doc);
       if (this.urlAgentEvents.length > 200) this.urlAgentEvents.shift();
+      if (this.store.available && (cleaned.runId || cleaned.targetUrl)) {
+        const ref = await this.resolveStandaloneRun(cleaned.runId ?? undefined, cleaned.targetUrl ?? undefined);
+        if (ref) {
+          await this.store.col('agent_activity').insertOne({
+            _id: id as never,
+            projectId: ref.projectId,
+            ...(cleaned.sessionId ?? ref.sessionId ? { sessionId: cleaned.sessionId ?? ref.sessionId } : {}),
+            ...(ref.runId ? { runId: ref.runId } : {}),
+            at: now,
+            type: cleaned.type,
+            endpoint: cleaned.endpoint ?? null,
+            tool: cleaned.tool ?? null,
+            severity: cleaned.severity ?? null,
+            title: cleaned.title,
+            detail: cleaned.detail ?? null,
+            data: cleaned.data ?? null,
+          } as never);
+          this.broadcast({ kind: 'agent', projectId: ref.projectId, at: now.toISOString() });
+        }
+      }
       res.status(202);
-      return { id: doc._id };
+      return { id };
     }));
 
-    app.get('/api/agent/events', h((req) => {
+    app.get('/api/agent/events', h(async (req) => {
       const limit = Math.min(500, Number(req.query.limit) || 50);
+      if (this.store.available && (typeof req.query.targetUrl === 'string' || typeof req.query.runId === 'string')) {
+        const ref = await this.resolveStandaloneRun(
+          typeof req.query.runId === 'string' ? req.query.runId : undefined,
+          typeof req.query.targetUrl === 'string' ? req.query.targetUrl : undefined,
+        );
+        if (ref) {
+          const filter: Record<string, unknown> = { projectId: ref.projectId };
+          if (typeof req.query.sessionId === 'string' && req.query.sessionId) filter.sessionId = req.query.sessionId;
+          if (typeof req.query.runId === 'string' && req.query.runId) filter.runId = req.query.runId;
+          const rows = await this.store.col('agent_activity').find(filter).sort({ at: -1 }).limit(limit).toArray();
+          return rows.reverse();
+        }
+      }
       return this.urlAgentEvents.slice(-limit);
     }));
 
-    app.post('/api/agent/findings', h((req, res) => {
+    app.post('/api/agent/findings', h(async (req, res) => {
       const body = z.object({
         title: z.string().trim().min(1).max(300),
         severity: z.enum(['high', 'medium', 'low', 'info']).default('medium'),
@@ -218,17 +429,78 @@ export class Service {
         suggestedNextStep: z.string().max(1000).optional(),
         tool: z.string().max(100).optional(),
         endpoint: z.string().max(300).optional(),
+        evidence: z.record(z.unknown()).optional(),
+        runId: z.string().max(200).optional(),
+        sessionId: z.string().max(200).optional(),
+        targetUrl: z.string().max(500).optional(),
       }).parse(req.body ?? {});
-      const id = `agf_${sha256(`${body.tool ?? 'agent'}|${body.endpoint ?? ''}|${body.title}`).slice(0, 20)}`;
+      const cleaned = scrub(body);
+      if (this.store.available && (cleaned.runId || cleaned.targetUrl)) {
+        const ref = await this.resolveStandaloneRun(cleaned.runId, cleaned.targetUrl);
+        if (ref) {
+          const saved = await this.persistAgentFinding(ref.projectId, {
+            ...cleaned,
+            runId: ref.runId,
+            sessionId: cleaned.sessionId ?? ref.sessionId,
+          });
+          const existing = this.urlAgentFindings.findIndex((f) => f._id === saved.id);
+          const memDoc = { _id: saved.id, ...cleaned, classification: 'unverified' as const };
+          if (existing >= 0) this.urlAgentFindings[existing] = memDoc;
+          else this.urlAgentFindings.push(memDoc);
+          this.broadcast({ kind: 'findings', projectId: ref.projectId, at: new Date().toISOString() });
+          res.status(201);
+          return saved;
+        }
+      }
+      const id = `agf_${sha256(`${cleaned.tool ?? 'agent'}|${cleaned.endpoint ?? ''}|${cleaned.title}`).slice(0, 20)}`;
       const existing = this.urlAgentFindings.findIndex((f) => f._id === id);
-      const doc = { _id: id, ...scrub(body), classification: 'unverified' as const };
+      const doc = { _id: id, ...cleaned, classification: 'unverified' as const };
       if (existing >= 0) this.urlAgentFindings[existing] = doc;
       else this.urlAgentFindings.push(doc);
       res.status(201);
       return { id };
     }));
 
-    app.get('/api/agent/findings', h(() => this.urlAgentFindings));
+    app.get('/api/agent/findings', h(async (req) => {
+      const { targetUrl, runId, sessionId } = req.query;
+      if (typeof targetUrl !== 'string' && typeof runId !== 'string' && typeof sessionId !== 'string') {
+        return this.urlAgentFindings;
+      }
+      if (!this.store.available) return [];
+      const run = typeof runId === 'string' ? await this.store.col('agent_runs').findOne({ _id: runId as never }) : null;
+      const session = typeof sessionId === 'string' ? await this.store.col('agent_sessions').findOne({ _id: sessionId as never }) : null;
+      const projectId = typeof targetUrl === 'string' ? targetProjectId(localTargetOrigin(targetUrl)) : run?.projectId ?? session?.projectId;
+      if (typeof projectId !== 'string' || (projectId !== LOCAL_TARGET_HISTORY && !/^target_[a-f0-9]{24}$/.test(projectId))) return [];
+      if (typeof runId === 'string' && run?.projectId !== projectId) return [];
+      if (typeof sessionId === 'string' && session?.projectId !== projectId) return [];
+      const filter: Record<string, unknown> = { projectId, source: 'agent' };
+      const scope = {
+        ...(typeof sessionId === 'string' ? { sessionId } : {}),
+        ...(typeof runId === 'string' ? { runId } : {}),
+      };
+      const evidenceByFinding = new Map<string, unknown>();
+      if (scope.sessionId || scope.runId) {
+        const observations = await this.store.col('security_observations').find({ ...filter, ...scope })
+          .sort({ observedAt: -1 }).limit(200).toArray();
+        for (const observation of observations) {
+          if (typeof observation.findingId === 'string' && !evidenceByFinding.has(observation.findingId)) {
+            evidenceByFinding.set(observation.findingId, observation.evidence ?? {});
+          }
+        }
+        const latest = {
+          ...(scope.sessionId ? { sessionId: scope.sessionId } : {}),
+          ...(scope.runId ? { lastRunId: scope.runId } : {}),
+        };
+        Object.assign(filter, evidenceByFinding.size
+          ? { $or: [latest, { _id: { $in: [...evidenceByFinding.keys()] } }] }
+          : latest);
+      }
+      const rows = await this.store.col('graph_findings').find(filter).sort({ severityRank: -1, lastSeenAt: -1 }).limit(200).toArray();
+      return rows.map((finding) => presentFinding({
+        ...finding,
+        evidence: evidenceByFinding.get(String(finding._id)) ?? finding.evidence,
+      }));
+    }));
 
     app.post('/api/local-target', h(async (req, res) => {
       const { url } = z.object({ url: z.string().trim().max(128) }).parse(req.body);
@@ -237,35 +509,19 @@ export class Service {
       if (!port || port > 65535 || port === this.cfg.port) {
         return res.status(400).json({ error: 'Enter a local app URL such as http://localhost:3000.' });
       }
-      const origin = `http://127.0.0.1:${port}`;
-      try {
-        const page = await fetch(origin, { redirect: 'manual', signal: AbortSignal.timeout(4000) });
-        const reader = page.body?.getReader();
+      const origin = localTargetOrigin(url);
+      const name = await fetchTargetTitle(origin);
+      let warning: string | undefined;
+      if (this.store.available) {
         try {
-          if (page.status >= 300 && page.status < 400) {
-            return res.status(502).json({ error: 'The app redirected its homepage.' });
-          }
-          if (!page.ok) return res.status(502).json({ error: `The app returned HTTP ${page.status}.` });
-
-          let name: string | undefined;
-          if (reader && page.headers.get('content-type')?.includes('text/html')) {
-            const decoder = new TextDecoder();
-            let html = '';
-            while (html.length < 16384) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              html += decoder.decode(value, { stream: true });
-              name = /<title\b[^>]*>([^<]*)<\/title\s*>/i.exec(html)?.[1]?.trim().slice(0, 160);
-              if (name || /<\/head\s*>/i.test(html)) break;
-            }
-          }
-          return { name: name || `localhost:${port}` };
-        } finally {
-          void reader?.cancel().catch(() => {});
+          await this.saveTargetProject(origin, name ?? null);
+        } catch {
+          warning = 'Connected, but the project could not be saved.';
         }
-      } catch {
-        return res.status(502).json({ error: 'Could not reach the local app. Check that it is running.' });
+      } else {
+        warning = 'Connected. MongoDB is unavailable.';
       }
+      return { origin, name: name ?? new URL(origin).host, warning };
     }));
 
     app.post('/api/projects', h(async (req) => {
@@ -460,8 +716,10 @@ export class Service {
         title: z.string().max(500),
         detail: z.string().max(4000).nullish(),
         data: z.record(z.unknown()).nullish(),
+        runId: z.string().max(200).nullish(),
+        sessionId: z.string().max(200).nullish(),
       }).parse(req.body ?? {});
-      const doc = { _id: newId('age') as never, projectId: s.id, at: new Date(), ...body };
+      const doc = { _id: newId('age') as never, projectId: s.id, at: new Date(), ...scrub(body) };
       await this.store.col('agent_activity').insertOne(doc);
       this.broadcast({ kind: 'agent', projectId: s.id, at: new Date().toISOString() });
       res.status(202);
@@ -502,12 +760,13 @@ export class Service {
 
     app.post('/api/projects/:id/agent/find-issues', h(async (req, res) => {
       const s = this.session(req);
-      const { scope, targetUrl } = z.object({
+      const { scope, targetUrl, sessionId } = z.object({
+        sessionId: z.string().trim().min(1).max(200).optional(),
         scope: z.string().trim().min(1, 'Enter a security scope to investigate.').max(2000),
         targetUrl: z.string().trim().max(500).optional(),
       }).parse(req.body ?? {});
 
-      const run = await this.startFindIssues(scope, s.id, targetUrl || undefined);
+      const run = await this.startFindIssues(scope, s.id, targetUrl || undefined, sessionId);
       res.status(202);
       return run;
     }));
@@ -517,7 +776,7 @@ export class Service {
 
     app.post('/api/projects/:id/agent/findings', h(async (req, res) => {
       const s = this.session(req);
-      const body = scrub(z.object({
+      const body = z.object({
         title: z.string().trim().min(1).max(300),
         severity: z.enum(['high', 'medium', 'low', 'info']).default('medium'),
         explanation: z.array(z.string().max(1000)).min(1),
@@ -525,33 +784,13 @@ export class Service {
         tool: z.string().max(100).optional(),
         endpoint: z.string().max(300).optional(),
         evidence: z.record(z.unknown()).optional(),
-      }).parse(req.body ?? {}));
-      const id = `agf_${sha256(`${s.id}|${body.tool ?? 'agent'}|${body.endpoint ?? ''}|${body.title}`).slice(0, 20)}`;
-      const now = new Date();
-      await this.store.col('graph_findings').updateOne(
-        { _id: id as never },
-        {
-          $set: {
-            projectId: s.id,
-            source: 'agent',
-            category: body.tool ?? 'agent_probe',
-            classification: 'unverified',
-            severity: body.severity,
-            severityRank: SEVERITY_RANK[body.severity],
-            title: body.title,
-            explanation: body.explanation,
-            suggestedNextStep: body.suggestedNextStep ?? 'Review the evidence and remediate the affected endpoint or code.',
-            evidence: body.evidence ?? {},
-            status: 'open',
-            lastSeenAt: now,
-          },
-          $setOnInsert: { firstSeenAt: now, nodes: [], edges: [], paths: [], locations: [], confidence: 'medium', limitations: [] },
-        },
-        { upsert: true },
-      );
-      this.broadcast({ kind: 'findings', projectId: s.id, at: now.toISOString() });
+        runId: z.string().max(200).optional(),
+        sessionId: z.string().max(200).optional(),
+      }).parse(req.body ?? {});
+      const saved = await this.persistAgentFinding(s.id, body);
+      this.broadcast({ kind: 'findings', projectId: s.id, at: new Date().toISOString() });
       res.status(201);
-      return { id };
+      return saved;
     }));
 
     app.get('/api/projects/:id/findings/:fid/observations', h(async (req) => {

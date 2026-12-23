@@ -88,9 +88,15 @@ Dependency Vulnerability Scanners:
 - trivy: runs Trivy vulnerability scanner over the dependency tree
 
 Dynamic Endpoint & Web Probes:
-- auth_probe: tests HTTP endpoints without authentication headers to detect missing auth controls
-- sqli_probe: sends quote-breaking SQL injection payloads to parameterized endpoints
-- security_headers_probe: audits HTTP response headers for missing security hardening headers
+- auth_probe: tests non-public HTTP endpoints without authentication headers (skipping public metadata, empty/anonymous guest responses, and SPA HTML fallbacks)
+- sqli_probe: sends safe non-destructive syntax checks to parameterized/query endpoints to detect unhandled 500s or DB error leakage
+- security_headers_probe: audits HTTP response headers, CORS policy, cookie flags, and disclosure headers across homepage and API routes
+- sensitive_exposure_probe: checks common accidental exposure paths (/.env, /.git/HEAD, /ftp, /swagger.json, /metrics, debug/config endpoints) ignoring SPA fallbacks
+- cors_probe: tests benign Origin headers (https://evil.example, null) for arbitrary Origin reflection, null origin trust, and wildcard CORS with credentials
+- http_methods_probe: sends safe OPTIONS requests to inspect Allow and Access-Control-Allow-Methods headers for risky advertised HTTP methods (TRACE, TRACK, CONNECT, unexpected write methods)
+- graphql_introspection_probe: checks /graphql (and discovered GraphQL paths) with a benign read-only introspection query, reporting exposed type count only
+- client_security_probe: passively audits homepage HTML and small same-origin JS bundles for missing Subresource Integrity (SRI), exposed .js.map source maps, and debug/TODO markers
+- error_handling_probe: checks benign nonexistent /api and /rest routes for verbose stack traces, filesystem path leaks, framework leaks, or unhandled 500 responses
 - schemathesis: runs Schemathesis OpenAPI schema fuzzing against the API
 - nuclei: runs Nuclei DAST vulnerability templates against the target web app
 """
@@ -144,13 +150,13 @@ def plan_scope_investigation(
 
 
 def suggest_endpoints_for_scope(scope: str, target_url: str) -> list[dict]:
-    """When no AST graph is available, ask the LLM for likely HTTP endpoints matching the user's scope."""
+    """When grounded discovery returns nothing, ask the LLM for unverified hints only (never hardcoded app routes)."""
     prompt = (
         f"Target web application URL: {target_url}\n"
         f"User security scope: {scope!r}\n\n"
-        "List up to 8 likely HTTP endpoints (method + path) on this app that match the scope.\n"
-        'Reply with ONLY a JSON array of objects like [{"method": "GET", "path": "/api/Orders"}, {"method": "POST", "path": "/api/BasketItems"}]. '
-        "Include parameterized paths using :id where relevant; do not explain."
+        "List up to 8 likely HTTP endpoints (method + path) matching the scope.\n"
+        'Reply with ONLY a JSON array of objects like [{"method": "GET", "path": "/api/items"}, {"method": "GET", "path": "/api/items/:id"}]. '
+        "Do not explain."
     )
     try:
         res = requests.post(
@@ -162,7 +168,7 @@ def suggest_endpoints_for_scope(scope: str, target_url: str) -> list[dict]:
         content = res.json()["message"]["content"]
         items = json.loads(content[content.index("["): content.rindex("]") + 1])
         eps = [
-            {"method": str(x.get("method", "GET")).upper(), "path": str(x["path"])}
+            {"method": str(x.get("method", "GET")).upper(), "path": str(x["path"]), "provenance": "llm_suggested", "verified": False}
             for x in items
             if isinstance(x, dict) and isinstance(x.get("path"), str) and x["path"].startswith("/")
         ]
@@ -170,11 +176,4 @@ def suggest_endpoints_for_scope(scope: str, target_url: str) -> list[dict]:
             return eps[:8]
     except (requests.RequestException, KeyError, ValueError, json.JSONDecodeError):
         pass
-    return [
-        {"method": "GET", "path": "/"},
-        {"method": "GET", "path": "/api/Orders"},
-        {"method": "GET", "path": "/api/Orders/:id"},
-        {"method": "GET", "path": "/api/BasketItems"},
-        {"method": "GET", "path": "/rest/basket/1"},
-        {"method": "GET", "path": "/rest/products/search"},
-    ]
+    return []

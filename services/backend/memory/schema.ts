@@ -192,6 +192,19 @@ export function validateMemoryInput(input: unknown): Validation<MemoryInput> {
 
 // ---------------------------------------------------------------- MongoDB $jsonSchema validators + indexes
 
+export function validateSessionTitle(value: unknown): Validation<string> {
+  return text(value, 200) ? { ok: true, value: value.trim() } : { ok: false, errors: ['title must be 1 to 200 characters'] };
+}
+
+const SESSION_SCHEMA = {
+  bsonType: 'object',
+  required: ['_id', 'projectId', 'title', 'createdAt'],
+  properties: {
+    _id: { bsonType: 'string' }, projectId: { bsonType: 'string' }, title: { bsonType: 'string', minLength: 1, maxLength: 200 },
+    targetOrigin: { bsonType: 'string' }, createdAt: { bsonType: 'date' },
+  },
+};
+
 const RUN_SCHEMA = {
   bsonType: 'object',
   required: ['_id', 'projectId', 'goal', 'kind', 'status', 'model', 'startedAt', 'eventCount'],
@@ -199,7 +212,7 @@ const RUN_SCHEMA = {
     _id: { bsonType: 'string' }, projectId: { bsonType: 'string', minLength: 1 }, goal: { bsonType: 'string', minLength: 1 },
     kind: { enum: [...RUN_KINDS] }, status: { enum: [...RUN_STATUSES] }, model: { bsonType: 'string', minLength: 1 },
     startedAt: { bsonType: 'date' }, eventCount: { bsonType: 'number', minimum: 0 },
-    targetOrigin: { bsonType: 'string' }, deletingAt: { bsonType: 'date' },
+    sessionId: { bsonType: 'string' }, targetOrigin: { bsonType: 'string' }, deletingAt: { bsonType: 'date' },
   },
 };
 
@@ -248,12 +261,15 @@ async function applyValidator(db: Db, name: string, schema: object) {
   }
 }
 
-/** Called once from Store.ensureIndexes(): creates the three collections with validators, then their indexes. */
+/** Called once from Store.ensureIndexes(): creates the collections with validators, then their indexes. */
 export async function ensureAgentMemory(db: Db) {
+  await applyValidator(db, 'agent_sessions', SESSION_SCHEMA);
   await applyValidator(db, 'agent_runs', RUN_SCHEMA);
   await applyValidator(db, 'agent_events', EVENT_SCHEMA);
   await applyValidator(db, 'agent_memories', MEMORY_SCHEMA);
   await Promise.all([
+    safeIndex(db, 'agent_sessions', { projectId: 1, createdAt: -1 }),
+    safeIndex(db, 'agent_runs', { projectId: 1, sessionId: 1, startedAt: -1, _id: -1 }),
     safeIndex(db, 'agent_runs', { projectId: 1, startedAt: -1 }),
     safeIndex(db, 'agent_runs', { projectId: 1, status: 1 }),
     // (runId, seq) unique: the same step can never be recorded twice.

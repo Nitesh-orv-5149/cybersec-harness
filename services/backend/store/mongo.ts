@@ -12,7 +12,7 @@ export const COLLECTIONS = [
   'projects', 'file_events', 'source_snapshots', 'graph_snapshots', 'analysis_runs',
   'graph_findings', 'browser_runs', 'browser_results', 'comparisons', 'verification_records',
   'security_scan_runs', 'security_observations', 'agent_activity',
-  'agent_requirements', 'agent_runs', 'agent_events', 'agent_memories', 'graph_nodes', 'graph_edges',
+  'agent_requirements', 'agent_sessions', 'agent_runs', 'agent_events', 'agent_memories', 'graph_nodes', 'graph_edges',
   'web_endpoints', 'web_scan_cache',
 ] as const;
 export type CollectionName = (typeof COLLECTIONS)[number];

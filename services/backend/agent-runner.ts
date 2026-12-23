@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 export interface FindIssuesOptions {
   projectId?: string;
+  sessionId?: string;
   runId: string;
   port: number;
   scope: string;
@@ -37,6 +38,9 @@ export function runAgentFindIssues(opts: FindIssuesOptions): Promise<void> {
   ];
   if (opts.projectId) {
     args.push('--project', opts.projectId);
+  }
+  if (opts.sessionId) {
+    args.push('--session-id', opts.sessionId);
   }
   if (opts.targetUrl) {
     args.push('--target-url', opts.targetUrl);

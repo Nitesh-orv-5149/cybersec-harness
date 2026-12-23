@@ -4,7 +4,7 @@ import type { Express, NextFunction, Request, RequestHandler, Response } from 'e
 import type { Store } from '../store/mongo.js';
 import { newId, redact, sha256 } from '../util.js';
 import {
-  validateEventInput, validateFinishInput, validateMemoryInput, validateRunInput, MEMORY_KINDS,
+  validateEventInput, validateFinishInput, validateMemoryInput, validateRunInput, validateSessionTitle, MEMORY_KINDS,
   type MemoryKind,
 } from './schema.js';
 
@@ -30,13 +30,83 @@ export function scrub<T>(value: T): T {
   return walk(value) as T;
 }
 
+const sessionWrites = new Set<string>();
+
 export class AgentMemory {
   constructor(private readonly store: Store) {}
 
-  async startRun(projectId: string, body: unknown, targetOrigin?: string) {
+  async createSession(projectId: string, title: unknown, targetOrigin?: string) {
+    const v = validateSessionTitle(title);
+    if (!v.ok) throw bad(v.errors);
+    const session = { _id: newId('ases'), projectId, title: scrub(v.value), createdAt: new Date(), ...(targetOrigin ? { targetOrigin } : {}) };
+    await this.store.col('agent_sessions').insertOne(session as never);
+    return { ...session, updatedAt: session.createdAt, lastRunAt: null, runCount: 0, running: false };
+  }
+
+  private async session(projectId: string, sessionId: string) {
+    const session = await this.store.col('agent_sessions').findOne({ _id: sessionId as never, projectId });
+    if (!session) throw fail(404, 'unknown agent session');
+    return session;
+  }
+
+  private async sessionSummary(session: NonNullable<Awaited<ReturnType<AgentMemory['session']>>>) {
+    const runs = this.store.col('agent_runs');
+    const key = { projectId: session.projectId, sessionId: session._id };
+    const [last, runCount, active] = await Promise.all([
+      runs.findOne(key, { sort: { startedAt: -1, _id: -1 } }),
+      runs.countDocuments(key),
+      runs.findOne({ ...key, status: 'running' }),
+    ]);
+    return { ...session, runCount, lastRunAt: last?.startedAt ?? null, updatedAt: last?.startedAt ?? session.createdAt, running: !!active };
+  }
+
+  async listSessions(projectId: string) {
+    const sessions = await this.store.col('agent_sessions').find({ projectId }).toArray();
+    const summaries = await Promise.all(sessions.map((session) => this.sessionSummary(session)));
+    return summaries.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime() || String(b._id).localeCompare(String(a._id)));
+  }
+
+  async getSession(projectId: string, sessionId: string, page?: unknown) {
+    const session = await this.session(projectId, sessionId);
+    const [summary, runs] = await Promise.all([this.sessionSummary(session), this.listRuns(projectId, page, sessionId)]);
+    return { session: summary, runs };
+  }
+
+  // The loopback service owns these writes. Serialize session deletion with run creation.
+  private async writeSession<T>(sessionId: string, write: () => Promise<T>) {
+    if (sessionWrites.has(sessionId)) throw fail(409, 'Session is being updated. Try again.');
+    sessionWrites.add(sessionId);
+    try { return await write(); }
+    finally { sessionWrites.delete(sessionId); }
+  }
+
+  async deleteSession(projectId: string, sessionId: string) {
+    return this.writeSession(sessionId, async () => {
+      await this.session(projectId, sessionId);
+      const runs = this.store.col('agent_runs');
+      const key = { projectId, sessionId };
+      if (await runs.findOne({ ...key, status: 'running' })) throw fail(409, 'Stop the run before deleting the session.');
+      for await (const run of runs.find(key).project({ _id: 1 })) {
+        await this.deleteRun(projectId, String(run._id));
+      }
+      await this.store.col('agent_sessions').deleteOne({ _id: sessionId as never, projectId });
+      return { ok: true };
+    });
+  }
+
+  async startSessionRun(projectId: string, goal: string, targetOrigin?: string, sessionId?: string) {
+    if (!sessionId) sessionId = (await this.createSession(projectId, goal.slice(0, 200), targetOrigin))._id;
+    const id = sessionId;
+    return this.writeSession(id, async () => {
+      await this.session(projectId, id);
+      return { ...await this.startRun(projectId, { goal }, targetOrigin, id), sessionId: id };
+    });
+  }
+
+  async startRun(projectId: string, body: unknown, targetOrigin?: string, sessionId?: string) {
     const v = validateRunInput({ ...(body as object), projectId });
     if (!v.ok) throw bad(v.errors);
-    const doc = { _id: newId('arun'), ...scrub(v.value), ...(targetOrigin ? { targetOrigin } : {}), status: 'running', startedAt: new Date(), eventCount: 0, errorCount: 0, toolCallCount: 0 };
+    const doc = { _id: newId('arun'), ...scrub(v.value), ...(sessionId ? { sessionId } : {}), ...(targetOrigin ? { targetOrigin } : {}), status: 'running', startedAt: new Date(), eventCount: 0, errorCount: 0, toolCallCount: 0 };
     await this.store.col('agent_runs').insertOne(doc as never);
     return doc;
   }
@@ -93,10 +163,11 @@ export class AgentMemory {
     return { ...r, durationMs };
   }
 
-  async listRuns(projectId: string, pageQuery?: unknown) {
+  async listRuns(projectId: string, pageQuery?: unknown, sessionId?: unknown) {
+    if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId)) throw bad(['invalid session id']);
     const page = pageQuery === undefined ? 0 : Number(pageQuery);
     if (!Number.isSafeInteger(page) || page < 0 || page > 10_000) throw bad(['invalid run history page']);
-    return this.store.col('agent_runs').find({ projectId }).sort({ startedAt: -1, _id: -1 }).skip(page * 50).limit(50).toArray();
+    return this.store.col('agent_runs').find({ projectId, ...(sessionId ? { sessionId } : {}) }).sort({ startedAt: -1, _id: -1 }).skip(page * 50).limit(50).toArray();
   }
 
   async runTrace(projectId: string, runId: string) {
@@ -218,8 +289,9 @@ export function registerAgentRoutes(app: Express, h: HandlerWrap, store: Store, 
   const base = '/api/projects/:id/agent';
   const route = (handler: RequestHandler) => handler;
 
+  registerSessionRoutes(app, h, mem, base, projectOf);
   app.post(`${base}/runs`, route(h((req) => mem.startRun(projectOf(req), req.body))));
-  app.get(`${base}/runs`, route(h((req) => mem.listRuns(projectOf(req), req.query.page))));
+  app.get(`${base}/runs`, route(h((req) => mem.listRuns(projectOf(req), req.query.page, req.query.sessionId))));
   app.get(`${base}/runs/:rid`, route(h((req) => mem.runTrace(projectOf(req), String(req.params.rid)))));
   app.delete(`${base}/runs/:rid`, route(h((req) => mem.deleteRun(projectOf(req), String(req.params.rid)))));
   app.post(`${base}/runs/:rid/events`, route(h((req) => mem.recordEvent(projectOf(req), String(req.params.rid), req.body))));
@@ -235,4 +307,21 @@ export function registerAgentRoutes(app: Express, h: HandlerWrap, store: Store, 
     includeUnverified: req.query.includeUnverified === 'true', limit: req.query.limit ? Number(req.query.limit) : undefined,
   }))));
   app.post(`${base}/memories/:mid/retire`, route(h((req) => mem.retire(projectOf(req), String(req.params.mid)))));
+}
+
+export function registerSessionRoutes(
+  app: Express, h: HandlerWrap, mem: AgentMemory, base: string,
+  projectOf: (req: Request, create?: boolean) => string | Promise<string>,
+  originOf?: (req: Request) => string,
+) {
+  app.get(`${base}/sessions`, h(async (req) => mem.listSessions(await projectOf(req))));
+  app.post(`${base}/sessions`, h(async (req, res) => {
+    const title = validateSessionTitle(req.body?.title ?? 'New session');
+    if (!title.ok) throw bad(title.errors);
+    const session = await mem.createSession(await projectOf(req, true), title.value, originOf?.(req));
+    res.status(201);
+    return session;
+  }));
+  app.get(`${base}/sessions/:sid`, h(async (req) => mem.getSession(await projectOf(req), String(req.params.sid), req.query.page)));
+  app.delete(`${base}/sessions/:sid`, h(async (req) => mem.deleteSession(await projectOf(req), String(req.params.sid))));
 }

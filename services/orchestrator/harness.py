@@ -76,11 +76,18 @@ def changed_endpoints(project_id: str) -> list[dict]:
 
 def log_event(project_id: str | None, type: str, title: str, *, endpoint: str | None = None,
               tool: str | None = None, severity: str | None = None, detail: str | None = None,
-              data: dict | None = None, required: bool = False) -> None:
+              data: dict | None = None, run_id: str | None = None, session_id: str | None = None,
+              target_url: str | None = None, required: bool = False) -> None:
     """Report one agent-activity event to the harness so it shows up in the dashboard's AI agent tab.
     Best-effort: a logging failure must never stop the investigation."""
-    payload = {"type": type, "title": title, "endpoint": endpoint, "tool": tool,
-               "severity": severity, "detail": detail, "data": data}
+    payload: dict = {"type": type, "title": title, "endpoint": endpoint, "tool": tool,
+                     "severity": severity, "detail": detail, "data": data}
+    if run_id:
+        payload["runId"] = run_id
+    if session_id:
+        payload["sessionId"] = session_id
+    if target_url and project_id is None:
+        payload["targetUrl"] = target_url
     try:
         requests.post(_url(project_id, "/agent/events"), json=payload, timeout=5).raise_for_status()
     except requests.RequestException as e:
@@ -230,8 +237,11 @@ def record_finding(
     tool: str | None = None,
     endpoint: str | None = None,
     evidence: dict | None = None,
-) -> None:
-    """Persist an agent-discovered finding to the project's open findings list."""
+    run_id: str | None = None,
+    session_id: str | None = None,
+    target_url: str | None = None,
+) -> dict | None:
+    """Persist an agent-discovered finding (and backing observation when runId/evidence is present)."""
     payload: dict = {
         "title": title,
         "severity": severity if severity in {"high", "medium", "low", "info"} else "medium",
@@ -245,7 +255,16 @@ def record_finding(
         payload["endpoint"] = endpoint
     if evidence:
         payload["evidence"] = evidence
+    if run_id:
+        payload["runId"] = run_id
+    if session_id:
+        payload["sessionId"] = session_id
+    if target_url and project_id is None:
+        payload["targetUrl"] = target_url
     try:
-        requests.post(_url(project_id, "/agent/findings"), json=payload, timeout=5).raise_for_status()
+        res = requests.post(_url(project_id, "/agent/findings"), json=payload, timeout=5)
+        res.raise_for_status()
+        return res.json() if res.content else None
     except requests.RequestException as e:
         print(f"[agent-finding] could not record finding ({e})")
+        return None
